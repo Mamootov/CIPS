@@ -110,8 +110,6 @@ func (o *Orchestrator) Execute(parentCtx context.Context, candidates []domain.Pr
 	if !o.isRunning.CompareAndSwap(false, true) {
 		return nil, fmt.Errorf("a scan is already in progress")
 	}
-	defer o.isRunning.Store(false)
-
 	ctx, cancel := context.WithCancel(parentCtx)
 	o.cancelFunc = cancel
 	defer cancel()
@@ -123,6 +121,14 @@ func (o *Orchestrator) Execute(parentCtx context.Context, candidates []domain.Pr
 		Deduplicated:  len(candidates),
 		IsRunning:     true,
 	}
+
+	defer func() {
+		o.isRunning.Store(false)
+		stats.IsRunning = false
+		if o.callbacks.OnStatsUpdate != nil {
+			o.callbacks.OnStatsUpdate(stats)
+		}
+	}()
 
 	if o.callbacks.OnStatsUpdate != nil {
 		o.callbacks.OnStatsUpdate(stats)

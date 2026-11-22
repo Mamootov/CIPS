@@ -555,10 +555,36 @@ const Cockpit = {
       });
       const data = await res.json();
       document.getElementById('ingest-modal').classList.remove('open');
-      this.hydrateSession();
-    this.updateProbeStudioDisplays();
+      this.resetFiltersToAll();
+      await this.hydrateSession();
+      this.updateProbeStudioDisplays();
+      this.switchTab('dashboard');
     } catch (e) {
       console.error('Ingest failed:', e);
+    }
+  },
+
+  // Reset active filter pills and search box to default 'All'
+  resetFiltersToAll() {
+    this.state.filter = { status: 'all', country: null, searchQuery: '' };
+
+    const searchInput = document.getElementById('node-search-input');
+    if (searchInput) searchInput.value = '';
+
+    const container = document.getElementById('filter-pills-container');
+    if (container) {
+      container.querySelectorAll('.pill').forEach(p => {
+        if (p.dataset.filter === 'all') {
+          p.classList.add('active');
+        } else {
+          p.classList.remove('active');
+        }
+      });
+    }
+
+    const countryContainer = document.getElementById('dynamic-country-pills');
+    if (countryContainer) {
+      countryContainer.querySelectorAll('.pill').forEach(p => p.classList.remove('active'));
     }
   },
 
@@ -633,8 +659,9 @@ const Cockpit = {
           await fetch('/api/reset', { method: 'POST' });
           this.state.reports.clear();
           this.state.selectedNodeId = null;
-          this.hydrateSession();
-    this.updateProbeStudioDisplays();
+          this.resetFiltersToAll();
+          await this.hydrateSession();
+          this.updateProbeStudioDisplays();
         }
       });
     }
@@ -776,10 +803,15 @@ const Cockpit = {
         };
       }
 
+      this.state.reports.clear();
       if (data.reports) {
         data.reports.forEach(r => {
           this.state.reports.set(r.config.id, r);
         });
+      }
+
+      if (typeof data.is_running === 'boolean') {
+        this.state.scanRunning = data.is_running;
       }
 
       this.updateCountersAndKPIs();
@@ -794,7 +826,7 @@ const Cockpit = {
     }
   },
 
-  // SSE: LISTEN TO BOTH NAMED EVENTS ('item_update', 'stats') AND DEFAULT ONMESSAGE
+  // SSE: LISTEN TO BOTH NAMED EVENTS ('item_update', 'stats', 'scan_complete') AND DEFAULT ONMESSAGE
   connectSSE() {
     const evtSource = new EventSource('/api/stream');
 
@@ -819,11 +851,19 @@ const Cockpit = {
     evtSource.addEventListener('stats', (event) => {
       try {
         const stats = JSON.parse(event.data);
-        if (stats.state === 'COMPLETE') {
+        if (stats.is_running === false || stats.state === 'COMPLETE') {
           this.state.scanRunning = false;
+          this.updateDockScanUI();
+        } else if (stats.is_running === true) {
+          this.state.scanRunning = true;
           this.updateDockScanUI();
         }
       } catch (e) {}
+    });
+
+    evtSource.addEventListener('scan_complete', (event) => {
+      this.state.scanRunning = false;
+      this.updateDockScanUI();
     });
 
     evtSource.onmessage = (event) => {
@@ -893,6 +933,21 @@ const Cockpit = {
       document.getElementById('bar-seg-geo').style.width = `${(geo / total) * 100}%`;
       document.getElementById('bar-seg-rate').style.width = `${(rate / total) * 100}%`;
       document.getElementById('bar-seg-fail').style.width = `${(fail / total) * 100}%`;
+    }
+
+    // Watchdog: If all ingested nodes have finished, ensure scanRunning is reset to false
+    if (this.state.scanRunning && total > 0) {
+      let allDone = true;
+      for (const r of this.state.reports.values()) {
+        if (r.state !== 'COMPLETE') {
+          allDone = false;
+          break;
+        }
+      }
+      if (allDone) {
+        this.state.scanRunning = false;
+        this.updateDockScanUI();
+      }
     }
 
     document.getElementById('legend-clean').textContent = `● ${clean} Available`;
@@ -1078,6 +1133,11 @@ const Cockpit = {
     // When filtering by available/clean, automatically sort descending by speed!
     if (this.state.filter.status === 'clean' || this.state.filter.status === 'available') {
       filtered.sort((a, b) => (b.download_speed_mbps || 0) - (a.download_speed_mbps || 0));
+    }
+
+    if (filtered.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="12" style="text-align:center; padding:36px; color:var(--text-muted); font-size:13px;">No proxy nodes match the active filter. <button style="color:var(--brand-mint); cursor:pointer; text-decoration:underline; background:none; border:none; margin-left:6px; font-weight:600;" onclick="Cockpit.resetFiltersToAll(); Cockpit.renderTable();">Show All Nodes</button></td></tr>`;
+      return;
     }
 
     tbody.innerHTML = filtered.map((r, idx) => this.generateRowHTML(r, idx + 1)).join('');

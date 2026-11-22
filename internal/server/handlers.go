@@ -194,16 +194,22 @@ func (sc *ServerContext) HandleScanStart(w http.ResponseWriter, r *http.Request)
 	}
 
 	go func() {
-		reports, err := sc.orchestrator.Execute(context.Background(), candidates)
-		if err != nil {
-			return
-		}
+		reports, _ := sc.orchestrator.Execute(context.Background(), candidates)
 
 		sc.mu.Lock()
 		for _, rep := range reports {
-			sc.reports[rep.Config.ID] = rep
+			if rep != nil && rep.Config.ID != "" {
+				sc.reports[rep.Config.ID] = rep
+			}
 		}
 		sc.mu.Unlock()
+
+		if sc.broadcaster != nil {
+			sc.broadcaster.BroadcastEvent("scan_complete", map[string]interface{}{
+				"status": "complete",
+				"total":  len(reports),
+			})
+		}
 	}()
 
 	w.Header().Set("Content-Type", "application/json")
