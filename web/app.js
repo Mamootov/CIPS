@@ -362,6 +362,7 @@ const Cockpit = {
   init() {
     this.setupViewNavigation();
     this.setupModals();
+    this.setupTableEvents();
     this.setupFilterEvents();
     this.setupGlobeFilterEvents();
     this.setupProbeStudio();
@@ -588,6 +589,78 @@ const Cockpit = {
     }
   },
 
+  // Table Events: Single-Click to Copy Proxy Link
+  setupTableEvents() {
+    const tbody = document.getElementById('cockpit-tbody');
+    if (tbody) {
+      tbody.addEventListener('click', (e) => {
+        // Diagnostic modal badges shouldn't trigger row copy
+        if (e.target.closest('.badge-geo') || e.target.closest('.badge-fail')) return;
+
+        const tr = e.target.closest('tr[data-node-id]');
+        if (!tr) return;
+
+        const nodeId = tr.dataset.nodeId;
+        const report = this.state.reports.get(nodeId);
+        if (!report || !report.config) return;
+
+        const uri = report.enriched_uri || report.config.raw_uri;
+        if (!uri) return;
+
+        this.copyToClipboard(uri);
+
+        tr.classList.add('row-copied');
+        setTimeout(() => tr.classList.remove('row-copied'), 600);
+
+        const remark = report.config.remark || report.config.server;
+        this.showToast(`Copied config: ${remark}`, '📋');
+      });
+    }
+  },
+
+  async copyToClipboard(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (err) {}
+
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try {
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      return true;
+    } catch (e) {
+      document.body.removeChild(ta);
+      return false;
+    }
+  },
+
+  showToast(message, icon = '📋', duration = 2500) {
+    const container = document.getElementById('toast-container');
+    if (!container) return;
+
+    const toast = document.createElement('div');
+    toast.className = 'cockpit-toast';
+    toast.innerHTML = `<span style="font-size:15px">${icon}</span><span>${message}</span>`;
+    container.appendChild(toast);
+
+    setTimeout(() => {
+      toast.classList.add('hide');
+      setTimeout(() => {
+        if (toast.parentNode) toast.parentNode.removeChild(toast);
+      }, 200);
+    }, duration);
+  },
+
   // 3. Filter Dock
   setupFilterEvents() {
     const container = document.getElementById('filter-pills-container');
@@ -725,10 +798,11 @@ const Cockpit = {
     try {
       const res = await fetch(`/api/export?format=${format}&filter=${filterType}`);
       const text = await res.text();
-      await navigator.clipboard.writeText(text);
-      alert(`Copied ${filterType} export (${format}) to clipboard!`);
+      await this.copyToClipboard(text);
+      this.showToast(`Copied ${filterType} export (${format.toUpperCase()}) to clipboard!`, '📦');
     } catch (e) {
       console.error('Export failed:', e);
+      this.showToast('Export failed. Check console.', '⚠️');
     }
   },
 
@@ -1176,7 +1250,10 @@ const Cockpit = {
         <td style="color:var(--text-muted); font-family:var(--font-mono)">${String(idx).padStart(2, '0')}</td>
         <td>
           <div class="node-cell">
-            <span class="node-remark">${r.config.remark || r.config.server}</span>
+            <div class="node-remark-row">
+              <span class="node-remark">${r.config.remark || r.config.server}</span>
+              <button class="btn-copy-node" title="Click row or button to copy config">📋 Copy</button>
+            </div>
             <span class="route-corridor">${this.state.origin.flag} ${this.state.origin.city} <span class="corridor-arrow">──────▶</span> ${destText}</span>
           </div>
         </td>
