@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -45,7 +44,7 @@ type XrayEngine struct {
 	mu          sync.Mutex
 	xrayPath    string
 	activeCmds  map[int]*exec.Cmd
-	tempFiles   []string
+	tempFiles   map[string]struct{}
 	portManager *pipeline.PortManager
 }
 
@@ -54,50 +53,14 @@ func NewXrayEngine(xrayPath string) *XrayEngine {
 	return &XrayEngine{
 		xrayPath:    xrayPath,
 		activeCmds:  make(map[int]*exec.Cmd),
+		tempFiles:   make(map[string]struct{}),
 		portManager: pipeline.DefaultPortManager,
 	}
 }
 
 // Ping performs a direct TCP/TLS handshake against the proxy server for Stage 1.
 func (xe *XrayEngine) Ping(ctx context.Context, cfg domain.ProxyConfig, timeoutMs int) (int64, error) {
-	if timeoutMs <= 0 {
-		timeoutMs = 3000
-	}
-	timeout := time.Duration(timeoutMs) * time.Millisecond
-
-	addr := net.JoinHostPort(cfg.Server, strconv.Itoa(cfg.Port))
-	dialer := &net.Dialer{Timeout: timeout}
-
-	start := time.Now()
-
-	// If TLS/Reality is configured, test TLS handshake as well
-	if cfg.Security == "tls" || cfg.Security == "reality" {
-		sni := cfg.SNI
-		if sni == "" {
-			sni = cfg.Server
-		}
-		tlsDialer := &tls.Dialer{
-			NetDialer: dialer,
-			Config: &tls.Config{
-				ServerName:         sni,
-				InsecureSkipVerify: true,
-			},
-		}
-		conn, err := tlsDialer.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return 0, err
-		}
-		_ = conn.Close()
-	} else {
-		conn, err := dialer.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return 0, err
-		}
-		_ = conn.Close()
-	}
-
-	latency := time.Since(start).Milliseconds()
-	return latency, nil
+	return pipeline.FastPing(ctx, cfg, timeoutMs)
 }
 
 // StartPool creates a single Xray process routing multiple local inbounds to multiple outbounds.
@@ -151,10 +114,10 @@ func (xe *XrayEngine) StartPool(ctx context.Context, configs []domain.ProxyConfi
 
 	xe.mu.Lock()
 	xe.activeCmds[cmdPid] = cmd
-	xe.tempFiles = append(xe.tempFiles, configPath)
+	xe.tempFiles[configPath] = struct{}{}
 	xe.mu.Unlock()
 
-	// Dynamic socket readiness polling (1.5s for single fallback, up to 3.5s for large multi-inbound pools)
+	// Dynamic socket readiness polling (1.5s for single fallback, up to 4s for large multi-inbound pools)
 	readyBudget := 1500 * time.Millisecond
 	if len(ports) > 1 {
 		readyBudget = time.Duration(1200+len(ports)*40) * time.Millisecond
@@ -166,54 +129,73 @@ func (xe *XrayEngine) StartPool(ctx context.Context, configs []domain.ProxyConfi
 	if err := WaitForPortsReady(ports, readyBudget); err != nil {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
 		}
 		_ = os.Remove(configPath)
 		xe.mu.Lock()
 		delete(xe.activeCmds, cmdPid)
+		delete(xe.tempFiles, configPath)
 		xe.mu.Unlock()
 		xe.portManager.ReleaseBatch(ports)
 		return nil, fmt.Errorf("xray socket initialization failed: %w", err)
 	}
 
 	var killOnce sync.Once
+	var releasePortsOnce sync.Once
+	doneCh := make(chan struct{})
+
+	cleanupTempAndMap := func() {
+		_ = os.Remove(configPath)
+		xe.mu.Lock()
+		delete(xe.activeCmds, cmdPid)
+		delete(xe.tempFiles, configPath)
+		xe.mu.Unlock()
+	}
+
 	killProcess := func() {
 		killOnce.Do(func() {
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
-			_ = os.Remove(configPath)
-			xe.mu.Lock()
-			delete(xe.activeCmds, cmdPid)
-			xe.mu.Unlock()
+			cleanupTempAndMap()
 		})
 	}
+
+	releaseAllPorts := func() {
+		releasePortsOnce.Do(func() {
+			xe.portManager.ReleaseBatch(ports)
+		})
+	}
+
+	// Single owner goroutine waits for process termination, then releases ports exactly once.
+	go func() {
+		_ = cmd.Wait()
+		cleanupTempAndMap()
+		releaseAllPorts()
+		close(doneCh)
+	}()
 
 	var activeCloseCount atomic.Int32
 	activeCloseCount.Store(int32(len(instances)))
 
-	// Wrap instances with cleanup
+	// Wrap instances with idempotent cleanup; ports are released only once Xray actually exits.
 	finalInstances := make([]domain.EngineInstance, len(instances))
 	for i, inst := range instances {
-		port := ports[i]
+		var instCloseOnce sync.Once
 		finalInstances[i] = &XrayInstance{
 			endpoint: inst.endpoint,
 			config:   inst.config,
 			onClose: func() error {
-				xe.portManager.ReleasePort(port)
-				if activeCloseCount.Add(-1) <= 0 {
-					killProcess()
-				}
+				instCloseOnce.Do(func() {
+					if activeCloseCount.Add(-1) <= 0 {
+						killProcess()
+						<-doneCh
+					}
+				})
 				return nil
 			},
 		}
 	}
-
-	// Goroutine to cleanup process when context finishes or command exits
-	go func() {
-		_ = cmd.Wait()
-		killProcess()
-		xe.portManager.ReleaseBatch(ports)
-	}()
 
 	return finalInstances, nil
 }
@@ -230,10 +212,10 @@ func (xe *XrayEngine) Shutdown() error {
 	}
 	xe.activeCmds = make(map[int]*exec.Cmd)
 
-	for _, f := range xe.tempFiles {
+	for f := range xe.tempFiles {
 		_ = os.Remove(f)
 	}
-	xe.tempFiles = nil
+	xe.tempFiles = make(map[string]struct{})
 
 	return nil
 }
@@ -330,6 +312,8 @@ func (xe *XrayEngine) convertConfigToOutbound(cfg domain.ProxyConfig, tag string
 		return xe.buildShadowsocksOutbound(cfg, tag)
 	case domain.ProtocolSocks5:
 		return xe.buildSocks5Outbound(cfg, tag)
+	case domain.ProtocolHTTP:
+		return xe.buildHTTPOutbound(cfg, tag)
 	default:
 		return xe.buildVLESSOutbound(cfg, tag)
 	}
@@ -364,6 +348,16 @@ func (xe *XrayEngine) buildVLESSOutbound(cfg domain.ProxyConfig, tag string) map
 
 func (xe *XrayEngine) buildVMessOutbound(cfg domain.ProxyConfig, tag string) map[string]interface{} {
 	streamSettings := xe.buildStreamSettings(cfg)
+	scy := "auto"
+	if s := cfg.ExtraParams["scy"]; s != "" {
+		scy = s
+	}
+	alterID := 0
+	if aidStr := cfg.ExtraParams["aid"]; aidStr != "" {
+		if parsed, err := strconv.Atoi(aidStr); err == nil && parsed >= 0 {
+			alterID = parsed
+		}
+	}
 	return map[string]interface{}{
 		"tag":      tag,
 		"protocol": "vmess",
@@ -375,8 +369,8 @@ func (xe *XrayEngine) buildVMessOutbound(cfg domain.ProxyConfig, tag string) map
 					"users": []map[string]interface{}{
 						{
 							"id":       cfg.UUID,
-							"alterId":  0,
-							"security": "auto",
+							"alterId":  alterID,
+							"security": scy,
 						},
 					},
 				},
@@ -426,22 +420,53 @@ func (xe *XrayEngine) buildShadowsocksOutbound(cfg domain.ProxyConfig, tag strin
 }
 
 func (xe *XrayEngine) buildSocks5Outbound(cfg domain.ProxyConfig, tag string) map[string]interface{} {
+	serverObj := map[string]interface{}{
+		"address": cfg.Server,
+		"port":    cfg.Port,
+	}
+	username := cfg.ExtraParams["username"]
+	if username != "" || cfg.UUID != "" {
+		serverObj["users"] = []map[string]interface{}{
+			{
+				"user": username,
+				"pass": cfg.UUID,
+			},
+		}
+	}
 	return map[string]interface{}{
 		"tag":      tag,
 		"protocol": "socks",
 		"settings": map[string]interface{}{
-			"servers": []map[string]interface{}{
-				{
-					"address": cfg.Server,
-					"port":    cfg.Port,
-				},
+			"servers": []map[string]interface{}{serverObj},
+		},
+	}
+}
+
+func (xe *XrayEngine) buildHTTPOutbound(cfg domain.ProxyConfig, tag string) map[string]interface{} {
+	serverObj := map[string]interface{}{
+		"address": cfg.Server,
+		"port":    cfg.Port,
+	}
+	username := cfg.ExtraParams["username"]
+	if username != "" || cfg.UUID != "" {
+		serverObj["users"] = []map[string]interface{}{
+			{
+				"user": username,
+				"pass": cfg.UUID,
 			},
+		}
+	}
+	return map[string]interface{}{
+		"tag":      tag,
+		"protocol": "http",
+		"settings": map[string]interface{}{
+			"servers": []map[string]interface{}{serverObj},
 		},
 	}
 }
 
 func (xe *XrayEngine) buildStreamSettings(cfg domain.ProxyConfig) map[string]interface{} {
-	network := cfg.Type
+	network := strings.ToLower(strings.TrimSpace(cfg.Type))
 	if network == "" {
 		network = "tcp"
 	}
@@ -458,33 +483,57 @@ func (xe *XrayEngine) buildStreamSettings(cfg domain.ProxyConfig) map[string]int
 		sni = cfg.Server
 	}
 
-	switch cfg.Security {
+	fp := cfg.ExtraParams["fp"]
+	if fp == "" {
+		fp = "chrome"
+	}
+
+	switch strings.ToLower(cfg.Security) {
 	case "reality":
 		stream["security"] = "reality"
 		reality := map[string]interface{}{
 			"serverName":  sni,
-			"fingerprint": "chrome",
+			"fingerprint": fp,
 		}
-		if pbk, ok := cfg.ExtraParams["pbk"]; ok {
+		if pbk, ok := cfg.ExtraParams["pbk"]; ok && pbk != "" {
 			reality["publicKey"] = pbk
 		}
 		if sid, ok := cfg.ExtraParams["sid"]; ok {
 			reality["shortId"] = sid
 		}
-		if spx, ok := cfg.ExtraParams["spx"]; ok {
+		if spx, ok := cfg.ExtraParams["spx"]; ok && spx != "" {
 			reality["spiderX"] = spx
 		}
 		stream["realitySettings"] = reality
 
 	case "tls":
 		stream["security"] = "tls"
-		stream["tlsSettings"] = map[string]interface{}{
+		tlsSettings := map[string]interface{}{
 			"serverName":  sni,
-			"fingerprint": "chrome",
+			"fingerprint": fp,
 		}
+		if alpnRaw := cfg.ExtraParams["alpn"]; alpnRaw != "" {
+			parts := strings.Split(alpnRaw, ",")
+			alpnList := make([]string, 0, len(parts))
+			for _, p := range parts {
+				if trimmed := strings.TrimSpace(p); trimmed != "" {
+					alpnList = append(alpnList, trimmed)
+				}
+			}
+			if len(alpnList) > 0 {
+				tlsSettings["alpn"] = alpnList
+			}
+		}
+		if pcs := cfg.ExtraParams["pcs"]; pcs != "" {
+			tlsSettings["pinnedPeerCertSha256"] = pcs
+		}
+		if vcn := cfg.ExtraParams["vcn"]; vcn != "" {
+			tlsSettings["verifyPeerCertByName"] = vcn
+		}
+		stream["tlsSettings"] = tlsSettings
 	}
 
-	switch strings.ToLower(network) {
+	switch network {
 	case "ws":
 		ws := map[string]interface{}{
 			"path": cfg.Path,
@@ -493,11 +542,65 @@ func (xe *XrayEngine) buildStreamSettings(cfg domain.ProxyConfig) map[string]int
 			ws["headers"] = map[string]string{"Host": cfg.Host}
 		}
 		stream["wsSettings"] = ws
+
 	case "grpc":
+		serviceName := cfg.ExtraParams["serviceName"]
+		if serviceName == "" {
+			serviceName = cfg.Path
+		}
 		grpc := map[string]interface{}{
-			"serviceName": cfg.Path,
+			"serviceName": serviceName,
+		}
+		if strings.EqualFold(cfg.ExtraParams["mode"], "multi") {
+			grpc["multiMode"] = true
 		}
 		stream["grpcSettings"] = grpc
+
+	case "httpupgrade":
+		hu := map[string]interface{}{
+			"path": cfg.Path,
+		}
+		if cfg.Host != "" {
+			hu["host"] = cfg.Host
+		}
+		stream["httpupgradeSettings"] = hu
+
+	case "xhttp", "splithttp":
+		xh := map[string]interface{}{
+			"path": cfg.Path,
+		}
+		if cfg.Host != "" {
+			xh["host"] = cfg.Host
+		}
+		if mode := cfg.ExtraParams["mode"]; mode != "" {
+			xh["mode"] = mode
+		}
+		if network == "splithttp" {
+			stream["splithttpSettings"] = xh
+		} else {
+			stream["xhttpSettings"] = xh
+		}
+
+	case "tcp":
+		if strings.EqualFold(cfg.ExtraParams["headerType"], "http") {
+			reqHeaders := map[string]interface{}{}
+			if cfg.Host != "" {
+				reqHeaders["Host"] = strings.Split(cfg.Host, ",")
+			}
+			paths := []string{"/"}
+			if cfg.Path != "" {
+				paths = strings.Split(cfg.Path, ",")
+			}
+			stream["tcpSettings"] = map[string]interface{}{
+				"header": map[string]interface{}{
+					"type": "http",
+					"request": map[string]interface{}{
+						"path":    paths,
+						"headers": reqHeaders,
+					},
+				},
+			}
+		}
 	}
 
 	return stream

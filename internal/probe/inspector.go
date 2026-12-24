@@ -3,6 +3,7 @@ package probe
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -14,7 +15,15 @@ import (
 var (
 	scriptTagRegex = regexp.MustCompile(`(?is)<script.*?>.*?</script>`)
 	titleTagRegex  = regexp.MustCompile(`(?i)<title>(.*?)</title>`)
+	localPortRegex = regexp.MustCompile(`127\.0\.0\.1:(\d+)`)
 )
+
+func extractInterceptURL(errStr, marker string) string {
+	if idx := strings.Index(errStr, marker); idx != -1 {
+		return strings.TrimSpace(errStr[idx+len(marker):])
+	}
+	return errStr
+}
 
 // InspectResponse performs deep multi-layer analysis of response status, headers, and payload.
 func InspectResponse(resp *http.Response, body []byte, reqErr error, targetURL string) domain.DiagnosticInfo {
@@ -23,7 +32,7 @@ func InspectResponse(resp *http.Response, body []byte, reqErr error, targetURL s
 		errStr := reqErr.Error()
 
 		if strings.Contains(errStr, "GOOGLE_REGION_BLOCKED_INTERCEPT:") {
-			urlPart := strings.TrimPrefix(errStr, "GOOGLE_REGION_BLOCKED_INTERCEPT:")
+			urlPart := extractInterceptURL(errStr, "GOOGLE_REGION_BLOCKED_INTERCEPT:")
 			return domain.DiagnosticInfo{
 				Layer:            domain.LayerTargetService,
 				InterceptionType: domain.InterceptGeoRestricted,
@@ -33,7 +42,7 @@ func InspectResponse(resp *http.Response, body []byte, reqErr error, targetURL s
 		}
 
 		if strings.Contains(errStr, "GOOGLE_UNUSUAL_TRAFFIC_INTERCEPT:") {
-			urlPart := strings.TrimPrefix(errStr, "GOOGLE_UNUSUAL_TRAFFIC_INTERCEPT:")
+			urlPart := extractInterceptURL(errStr, "GOOGLE_UNUSUAL_TRAFFIC_INTERCEPT:")
 			return domain.DiagnosticInfo{
 				Layer:            domain.LayerTargetService,
 				InterceptionType: domain.InterceptGoogleUnusualTraffic,
@@ -43,7 +52,11 @@ func InspectResponse(resp *http.Response, body []byte, reqErr error, targetURL s
 		}
 
 		if strings.Contains(errStr, "connectex") || strings.Contains(errStr, "actively refused it") || strings.Contains(errStr, "connection refused") {
-			recentLogs := engine.GlobalEngineLog.Lines()
+			port := 0
+			if m := localPortRegex.FindStringSubmatch(errStr); len(m) > 1 {
+				port, _ = strconv.Atoi(m[1])
+			}
+			recentLogs := engine.GlobalEngineLog.GetLogsForPort(port, 5)
 			recentText := strings.Join(recentLogs, "\n")
 			recentLower := strings.ToLower(recentText)
 
@@ -67,13 +80,11 @@ func InspectResponse(resp *http.Response, body []byte, reqErr error, targetURL s
 				summary = "Protocol handshake failed with upstream server"
 			}
 
-			// Capture up to 3 most relevant recent error lines
+			// Capture up to 3 most relevant lines from the scoped log subset
 			var snippet []string
 			for i := len(recentLogs) - 1; i >= 0 && len(snippet) < 3; i-- {
 				l := recentLogs[i]
-				if strings.Contains(l, "failed") || strings.Contains(l, "error") || strings.Contains(l, "Warning") {
-					snippet = append([]string{l}, snippet...)
-				}
+				snippet = append([]string{l}, snippet...)
 			}
 
 			return domain.DiagnosticInfo{

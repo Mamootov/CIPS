@@ -16,8 +16,27 @@ type OrchestratorCallbacks struct {
 	OnItemUpdate  func(report *domain.ProxyEvaluationReport)
 }
 
+type ipResultProbe interface {
+	EvaluateWithIP(ctx context.Context, endpoint string) (domain.ProbeResult, *domain.IPEnrichment)
+}
+
+type legacyIPEnricher interface {
+	ExtractIPInfo(ctx context.Context, endpoint string) (domain.IPEnrichment, error)
+}
+
+type runConfig struct {
+	probes          []domain.IProbe
+	speedProbe      domain.IProbe
+	enableSpeedtest bool
+	callbacks       OrchestratorCallbacks
+	concurrency     int
+	pingTimeout     int
+	probeTimeout    int
+}
+
 // Orchestrator manages the end-to-end two-stage proxy scanning pipeline.
 type Orchestrator struct {
+	mu              sync.RWMutex
 	engine          domain.IProxyEngine
 	probes          []domain.IProbe
 	speedProbe      domain.IProbe
@@ -59,26 +78,43 @@ func NewOrchestrator(
 	}
 }
 
+// SetCallbacks wires real-time event hooks safely without reconstructing the orchestrator.
+func (o *Orchestrator) SetCallbacks(callbacks OrchestratorCallbacks) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.callbacks = callbacks
+}
+
 // SetSpeedOptions configures conditional download speed measurement.
 func (o *Orchestrator) SetSpeedOptions(enable bool, probe domain.IProbe) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	o.enableSpeedtest = enable
 	o.speedProbe = probe
 }
 
 // SetProbes dynamically updates active probes.
 func (o *Orchestrator) SetProbes(probes []domain.IProbe) {
-	o.probes = probes
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	copied := make([]domain.IProbe, len(probes))
+	copy(copied, probes)
+	o.probes = copied
 }
 
 // SetConcurrency dynamically updates the worker concurrency.
 func (o *Orchestrator) SetConcurrency(c int) {
 	if c > 0 {
+		o.mu.Lock()
 		o.concurrency = c
+		o.mu.Unlock()
 	}
 }
 
 // SetTimeouts updates Stage 1 ping and Stage 2 probe timeouts.
 func (o *Orchestrator) SetTimeouts(p1Timeout, p2Timeout int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if p1Timeout > 0 {
 		o.pingTimeout = p1Timeout
 	}
@@ -89,8 +125,12 @@ func (o *Orchestrator) SetTimeouts(p1Timeout, p2Timeout int) {
 
 // Cancel terminates any currently executing scan session immediately.
 func (o *Orchestrator) Cancel() {
-	if o.cancelFunc != nil {
-		o.cancelFunc()
+	o.mu.Lock()
+	cancel := o.cancelFunc
+	o.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
 	o.isRunning.Store(false)
 	_ = o.engine.Shutdown()
@@ -99,6 +139,38 @@ func (o *Orchestrator) Cancel() {
 // IsRunning indicates if a scan is currently active.
 func (o *Orchestrator) IsRunning() bool {
 	return o.isRunning.Load()
+}
+
+func (o *Orchestrator) snapshotRunConfig() runConfig {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	probesCopy := make([]domain.IProbe, len(o.probes))
+	copy(probesCopy, o.probes)
+
+	return runConfig{
+		probes:          probesCopy,
+		speedProbe:      o.speedProbe,
+		enableSpeedtest: o.enableSpeedtest,
+		callbacks:       o.callbacks,
+		concurrency:     o.concurrency,
+		pingTimeout:     o.pingTimeout,
+		probeTimeout:    o.probeTimeout,
+	}
+}
+
+func snapshotStats(stats *domain.ScanSessionStats, running bool) domain.ScanSessionStats {
+	return domain.ScanSessionStats{
+		SessionID:     stats.SessionID,
+		StartTime:     stats.StartTime,
+		TotalIngested: stats.TotalIngested,
+		Deduplicated:  stats.Deduplicated,
+		Stage1Alive:   atomic.LoadInt64(&stats.Stage1Alive),
+		Stage1Dead:    atomic.LoadInt64(&stats.Stage1Dead),
+		Stage2Clean:   atomic.LoadInt64(&stats.Stage2Clean),
+		Stage2Failed:  atomic.LoadInt64(&stats.Stage2Failed),
+		IsRunning:     running,
+	}
 }
 
 // Execute runs the two-stage evaluation pipeline across the provided proxy candidates.
@@ -110,9 +182,19 @@ func (o *Orchestrator) Execute(parentCtx context.Context, candidates []domain.Pr
 	if !o.isRunning.CompareAndSwap(false, true) {
 		return nil, fmt.Errorf("a scan is already in progress")
 	}
+
+	cfg := o.snapshotRunConfig()
+
 	ctx, cancel := context.WithCancel(parentCtx)
+	o.mu.Lock()
 	o.cancelFunc = cancel
-	defer cancel()
+	o.mu.Unlock()
+	defer func() {
+		cancel()
+		o.mu.Lock()
+		o.cancelFunc = nil
+		o.mu.Unlock()
+	}()
 
 	stats := domain.ScanSessionStats{
 		SessionID:     fmt.Sprintf("session-%d", time.Now().Unix()),
@@ -124,51 +206,50 @@ func (o *Orchestrator) Execute(parentCtx context.Context, candidates []domain.Pr
 
 	defer func() {
 		o.isRunning.Store(false)
-		stats.IsRunning = false
-		if o.callbacks.OnStatsUpdate != nil {
-			o.callbacks.OnStatsUpdate(stats)
+		if cfg.callbacks.OnStatsUpdate != nil {
+			cfg.callbacks.OnStatsUpdate(snapshotStats(&stats, false))
 		}
 	}()
 
-	if o.callbacks.OnStatsUpdate != nil {
-		o.callbacks.OnStatsUpdate(stats)
+	if cfg.callbacks.OnStatsUpdate != nil {
+		cfg.callbacks.OnStatsUpdate(snapshotStats(&stats, true))
 	}
 
 	reports := make([]*domain.ProxyEvaluationReport, len(candidates))
-	for i, cfg := range candidates {
-		reports[i] = domain.NewReport(cfg)
-		if o.callbacks.OnItemUpdate != nil {
-			o.callbacks.OnItemUpdate(reports[i])
+	for i, c := range candidates {
+		reports[i] = domain.NewReport(c)
+		if cfg.callbacks.OnItemUpdate != nil {
+			cfg.callbacks.OnItemUpdate(reports[i].Clone())
 		}
 	}
 
 	// -------------------------------------------------------------
 	// STAGE 1: Fast Reachability Handshake (Ping Triage)
 	// -------------------------------------------------------------
-	stage1Pool := NewWorkerPool(ctx, o.concurrency*2) // Fast pings can use higher concurrency
+	stage1Pool := NewWorkerPool(ctx, cfg.concurrency*2) // Fast pings can use higher concurrency
 	var aliveReports []*domain.ProxyEvaluationReport
 	var aliveMu sync.Mutex
 
 	for _, rep := range reports {
 		r := rep
 		r.State = domain.StateStage1Testing
-		if o.callbacks.OnItemUpdate != nil {
-			o.callbacks.OnItemUpdate(r)
+		if cfg.callbacks.OnItemUpdate != nil {
+			cfg.callbacks.OnItemUpdate(r.Clone())
 		}
 
 		stage1Pool.Submit(func() {
-			latency, err := FastPing(ctx, r.Config, o.pingTimeout)
-			if err != nil || latency <= 0 {
+			latency, err := FastPing(ctx, r.Config, cfg.pingTimeout)
+			if err != nil {
 				r.Stage1Passed = false
 				r.Stage1LatencyMs = 0
-				r.State = domain.StateComplete
+				r.State = domain.StateStage1Dead
 				r.IsClean = false
-				for _, p := range o.probes {
+				for _, p := range cfg.probes {
 					r.ProbeResults[p.ID()] = domain.ProbeResult{
 						ProbeID:      p.ID(),
 						ProbeName:    p.Name(),
 						Status:       domain.StatusFail,
-						ErrorMessage: "Ping handshake timed out or node unreachable",
+						ErrorMessage: fmt.Sprintf("Ping handshake failed: %v", err),
 						Diagnostic: &domain.DiagnosticInfo{
 							Layer:            domain.LayerUpstreamProxy,
 							InterceptionType: domain.InterceptUpstreamRefused,
@@ -188,11 +269,11 @@ func (o *Orchestrator) Execute(parentCtx context.Context, candidates []domain.Pr
 				aliveMu.Unlock()
 			}
 
-			if o.callbacks.OnItemUpdate != nil {
-				o.callbacks.OnItemUpdate(r.Clone())
+			if cfg.callbacks.OnItemUpdate != nil {
+				cfg.callbacks.OnItemUpdate(r.Clone())
 			}
-			if o.callbacks.OnStatsUpdate != nil {
-				o.callbacks.OnStatsUpdate(stats)
+			if cfg.callbacks.OnStatsUpdate != nil {
+				cfg.callbacks.OnStatsUpdate(snapshotStats(&stats, true))
 			}
 		})
 	}
@@ -200,18 +281,14 @@ func (o *Orchestrator) Execute(parentCtx context.Context, candidates []domain.Pr
 	stage1Pool.Wait()
 
 	if ctx.Err() != nil {
-		stats.IsRunning = false
-		if o.callbacks.OnStatsUpdate != nil {
-			o.callbacks.OnStatsUpdate(stats)
-		}
 		return reports, ctx.Err()
 	}
 
 	// -------------------------------------------------------------
 	// STAGE 2: Service Probing & IP Metadata Enrichment
 	// -------------------------------------------------------------
-	if len(aliveReports) > 0 && len(o.probes) > 0 {
-		batchSize := o.concurrency
+	if len(aliveReports) > 0 && len(cfg.probes) > 0 {
+		batchSize := cfg.concurrency
 		if batchSize <= 0 {
 			batchSize = 20
 		}
@@ -235,17 +312,21 @@ func (o *Orchestrator) Execute(parentCtx context.Context, candidates []domain.Pr
 			// Launch pool of local proxy tunnels
 			instances, err := o.engine.StartPool(ctx, chunkConfigs)
 			if err != nil {
-				// Fallback: Try individual instances in parallel if pool creation failed (e.g. 1 bad config poisoned the batch)
-				var fbWg sync.WaitGroup
+				// Bounded fallback: isolate individual configs without spawning an unbounded storm of Xray processes
+				fbConcurrency := 4
+				if len(chunkReports) < fbConcurrency {
+					fbConcurrency = len(chunkReports)
+				}
+				fbPool := NewWorkerPool(ctx, fbConcurrency)
+
 				for _, r := range chunkReports {
-					fbWg.Add(1)
-					go func(rep *domain.ProxyEvaluationReport) {
-						defer fbWg.Done()
+					rep := r
+					fbPool.Submit(func() {
 						singleInstance, sErr := o.engine.StartPool(ctx, []domain.ProxyConfig{rep.Config})
 						if sErr != nil || len(singleInstance) == 0 {
 							rep.State = domain.StateComplete
 							rep.IsClean = false
-							for _, p := range o.probes {
+							for _, p := range cfg.probes {
 								rep.ProbeResults[p.ID()] = domain.ProbeResult{
 									ProbeID:      p.ID(),
 									ProbeName:    p.Name(),
@@ -259,18 +340,21 @@ func (o *Orchestrator) Execute(parentCtx context.Context, candidates []domain.Pr
 								}
 							}
 							atomic.AddInt64(&stats.Stage2Failed, 1)
-							if o.callbacks.OnItemUpdate != nil {
-								o.callbacks.OnItemUpdate(rep)
+							if cfg.callbacks.OnItemUpdate != nil {
+								cfg.callbacks.OnItemUpdate(rep.Clone())
+							}
+							if cfg.callbacks.OnStatsUpdate != nil {
+								cfg.callbacks.OnStatsUpdate(snapshotStats(&stats, true))
 							}
 							return
 						}
 
 						inst := singleInstance[0]
 						defer inst.Close()
-						o.evaluateProxyProbes(ctx, rep, inst.SOCKS5Endpoint(), &stats)
-					}(r)
+						o.evaluateProxyProbes(ctx, cfg, rep, inst.SOCKS5Endpoint(), &stats)
+					})
 				}
-				fbWg.Wait()
+				fbPool.Wait()
 				continue
 			}
 
@@ -282,7 +366,7 @@ func (o *Orchestrator) Execute(parentCtx context.Context, candidates []domain.Pr
 				chunkWg.Add(1)
 				go func(r *domain.ProxyEvaluationReport, ep string) {
 					defer chunkWg.Done()
-					o.evaluateProxyProbes(ctx, r, ep, &stats)
+					o.evaluateProxyProbes(ctx, cfg, r, ep, &stats)
 				}(rep, endpoint)
 			}
 
@@ -295,16 +379,12 @@ func (o *Orchestrator) Execute(parentCtx context.Context, candidates []domain.Pr
 		}
 	}
 
-	stats.IsRunning = false
-	if o.callbacks.OnStatsUpdate != nil {
-		o.callbacks.OnStatsUpdate(stats)
-	}
-
 	return reports, nil
 }
 
 func (o *Orchestrator) evaluateProxyProbes(
 	ctx context.Context,
+	cfg runConfig,
 	r *domain.ProxyEvaluationReport,
 	endpoint string,
 	stats *domain.ScanSessionStats,
@@ -314,7 +394,7 @@ func (o *Orchestrator) evaluateProxyProbes(
 
 	hasAIPass := false
 
-	timeoutMs := o.probeTimeout
+	timeoutMs := cfg.probeTimeout
 	if timeoutMs <= 0 {
 		timeoutMs = 8000
 	}
@@ -322,21 +402,25 @@ func (o *Orchestrator) evaluateProxyProbes(
 	defer cancel()
 	probeCtx = context.WithValue(probeCtx, "config_id", r.Config.ID)
 
-	for _, p := range o.probes {
+	for _, p := range cfg.probes {
 		probe := p
 		probeWg.Add(1)
 
 		go func() {
 			defer probeWg.Done()
-			res := probe.Evaluate(probeCtx, endpoint)
 
+			var res domain.ProbeResult
 			var extractedIP *domain.IPEnrichment
-			// If probe provides IP information extraction
-			if enricher, ok := probe.(interface {
-				ExtractIPInfo(ctx context.Context, endpoint string) (domain.IPEnrichment, error)
-			}); ok && res.Status == domain.StatusPass {
-				if ipInfo, err := enricher.ExtractIPInfo(probeCtx, endpoint); err == nil {
-					extractedIP = &ipInfo
+
+			// Single-shot IP probe avoids issuing duplicate external IP-intel requests per node
+			if ipProbe, ok := probe.(ipResultProbe); ok {
+				res, extractedIP = ipProbe.EvaluateWithIP(probeCtx, endpoint)
+			} else {
+				res = probe.Evaluate(probeCtx, endpoint)
+				if enricher, ok := probe.(legacyIPEnricher); ok && res.Status == domain.StatusPass {
+					if ipInfo, err := enricher.ExtractIPInfo(probeCtx, endpoint); err == nil {
+						extractedIP = &ipInfo
+					}
 				}
 			}
 
@@ -352,19 +436,23 @@ func (o *Orchestrator) evaluateProxyProbes(
 			snapshot := r.Clone()
 			resultsMu.Unlock()
 
-			if o.callbacks.OnItemUpdate != nil {
-				o.callbacks.OnItemUpdate(snapshot)
+			if cfg.callbacks.OnItemUpdate != nil {
+				cfg.callbacks.OnItemUpdate(snapshot)
 			}
 		}()
 	}
 
 	probeWg.Wait()
 
-	// Stage 2B: Conditional Speedtest (ONLY if at least one AI service passed!)
-	if o.enableSpeedtest && hasAIPass && o.speedProbe != nil {
-		speedRes := o.speedProbe.Evaluate(probeCtx, endpoint)
+	// Stage 2B: Conditional Speedtest (ONLY if at least one AI service passed and parent scan is not canceled)
+	// Derived from parent ctx (NOT probeCtx) so a slow/timed-out Stage 2A probe cannot starve Speedtest.
+	if ctx.Err() == nil && cfg.enableSpeedtest && hasAIPass && cfg.speedProbe != nil {
+		speedCtx, speedCancel := context.WithTimeout(ctx, 12*time.Second)
+		speedRes := cfg.speedProbe.Evaluate(speedCtx, endpoint)
+		speedCancel()
+
 		resultsMu.Lock()
-		r.ProbeResults[o.speedProbe.ID()] = speedRes
+		r.ProbeResults[cfg.speedProbe.ID()] = speedRes
 		if speedRes.Status == domain.StatusPass {
 			var mbps float64
 			if _, sErr := fmt.Sscanf(speedRes.ErrorMessage, "%f Mbps", &mbps); sErr == nil {
@@ -374,8 +462,8 @@ func (o *Orchestrator) evaluateProxyProbes(
 		snapshot := r.Clone()
 		resultsMu.Unlock()
 
-		if o.callbacks.OnItemUpdate != nil {
-			o.callbacks.OnItemUpdate(snapshot)
+		if cfg.callbacks.OnItemUpdate != nil {
+			cfg.callbacks.OnItemUpdate(snapshot)
 		}
 	}
 
@@ -391,10 +479,10 @@ func (o *Orchestrator) evaluateProxyProbes(
 	finalSnapshot := r.Clone()
 	resultsMu.Unlock()
 
-	if o.callbacks.OnItemUpdate != nil {
-		o.callbacks.OnItemUpdate(finalSnapshot)
+	if cfg.callbacks.OnItemUpdate != nil {
+		cfg.callbacks.OnItemUpdate(finalSnapshot)
 	}
-	if o.callbacks.OnStatsUpdate != nil {
-		o.callbacks.OnStatsUpdate(*stats)
+	if cfg.callbacks.OnStatsUpdate != nil {
+		cfg.callbacks.OnStatsUpdate(snapshotStats(stats, true))
 	}
 }

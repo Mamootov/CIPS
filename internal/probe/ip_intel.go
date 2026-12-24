@@ -46,6 +46,12 @@ func (p *IPIntelProbe) Name() string {
 }
 
 func (p *IPIntelProbe) Evaluate(ctx context.Context, proxyEndpoint string) domain.ProbeResult {
+	res, _ := p.EvaluateWithIP(ctx, proxyEndpoint)
+	return res
+}
+
+// EvaluateWithIP runs IP intelligence once and returns both the ProbeResult and enriched metadata.
+func (p *IPIntelProbe) EvaluateWithIP(ctx context.Context, proxyEndpoint string) (domain.ProbeResult, *domain.IPEnrichment) {
 	start := time.Now()
 
 	// Add slight random jitter (50ms - 150ms) to prevent burst collisions
@@ -58,7 +64,7 @@ func (p *IPIntelProbe) Evaluate(ctx context.Context, proxyEndpoint string) domai
 			ProbeName:    p.Name(),
 			Status:       domain.StatusFail,
 			ErrorMessage: "Context canceled",
-		}
+		}, nil
 	}
 
 	ipInfo, err := p.ExtractIPInfo(ctx, proxyEndpoint)
@@ -75,7 +81,7 @@ func (p *IPIntelProbe) Evaluate(ctx context.Context, proxyEndpoint string) domai
 			Status:       domain.StatusFail,
 			LatencyMs:    latency,
 			ErrorMessage: errMsg,
-		}
+		}, nil
 	}
 
 	return domain.ProbeResult{
@@ -84,7 +90,7 @@ func (p *IPIntelProbe) Evaluate(ctx context.Context, proxyEndpoint string) domai
 		Status:    domain.StatusPass,
 		HTTPCode:  200,
 		LatencyMs: latency,
-	}
+	}, &ipInfo
 }
 
 // ExtractIPInfo queries multi-tier IP intelligence sources with automatic fallback.
@@ -127,7 +133,7 @@ func queryIPAPI(ctx context.Context, client tls_client.HttpClient) (domain.IPEnr
 	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, "GET", "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,org,as,query,hosting", nil)
+	req, err := http.NewRequestWithContext(reqCtx, "GET", "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,org,as,query,hosting,lat,lon", nil)
 	if err != nil {
 		return domain.IPEnrichment{}, err
 	}

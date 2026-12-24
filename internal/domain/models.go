@@ -37,16 +37,33 @@ type ProxyConfig struct {
 
 // ComputeID calculates a deterministic deduplication hash for the proxy.
 func (c *ProxyConfig) ComputeID() string {
-	raw := fmt.Sprintf("%s://%s:%s@%s:%d?sec=%s&sni=%s&type=%s&path=%s",
+	var pbk, sid, flow, method, serviceName, headerType, username string
+	if c.ExtraParams != nil {
+		pbk = c.ExtraParams["pbk"]
+		sid = c.ExtraParams["sid"]
+		flow = c.ExtraParams["flow"]
+		method = c.ExtraParams["method"]
+		serviceName = c.ExtraParams["serviceName"]
+		headerType = c.ExtraParams["headerType"]
+		username = c.ExtraParams["username"]
+	}
+	raw := fmt.Sprintf("%s://%s:%s@%s:%d?sec=%s&sni=%s&host=%s&type=%s&path=%s&pbk=%s&sid=%s&flow=%s&method=%s&svc=%s&ht=%s",
 		strings.ToLower(string(c.Protocol)),
+		username,
 		c.UUID,
-		c.Server,
 		c.Server,
 		c.Port,
 		c.Security,
 		c.SNI,
+		c.Host,
 		c.Type,
 		c.Path,
+		pbk,
+		sid,
+		flow,
+		method,
+		serviceName,
+		headerType,
 	)
 	h := sha256.Sum256([]byte(raw))
 	return fmt.Sprintf("%x", h)

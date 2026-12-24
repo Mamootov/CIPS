@@ -61,6 +61,11 @@ func parseVLESS(raw string) (domain.ProxyConfig, error) {
 		remark = unescaped
 	}
 
+	pathVal := q.Get("path")
+	if pathVal == "" {
+		pathVal = q.Get("serviceName")
+	}
+
 	cfg := domain.ProxyConfig{
 		RawURI:      raw,
 		Protocol:    domain.ProtocolVLESS,
@@ -70,7 +75,7 @@ func parseVLESS(raw string) (domain.ProxyConfig, error) {
 		Security:    q.Get("security"),
 		SNI:         q.Get("sni"),
 		Host:        q.Get("host"),
-		Path:        q.Get("path"),
+		Path:        pathVal,
 		Type:        q.Get("type"),
 		Remark:      remark,
 		ExtraParams: extra,
@@ -81,8 +86,7 @@ func parseVLESS(raw string) (domain.ProxyConfig, error) {
 }
 
 func parseVMess(raw string) (domain.ProxyConfig, error) {
-	b64Part := strings.TrimPrefix(raw, "vmess://")
-	b64Part = strings.TrimPrefix(b64Part, "VMESS://")
+	b64Part := raw[len("vmess://"):]
 
 	decoded, err := decodeBase64Flexible(b64Part)
 	if err != nil {
@@ -95,8 +99,15 @@ func parseVMess(raw string) (domain.ProxyConfig, error) {
 	}
 
 	server, _ := data["add"].(string)
-	portStr := fmt.Sprintf("%v", data["port"])
-	port, _ := strconv.Atoi(portStr)
+	var port int
+	switch v := data["port"].(type) {
+	case float64:
+		port = int(v)
+	case string:
+		port, _ = strconv.Atoi(strings.TrimSpace(v))
+	default:
+		port, _ = strconv.Atoi(strings.TrimSpace(fmt.Sprintf("%v", v)))
+	}
 	id, _ := data["id"].(string)
 	ps, _ := data["ps"].(string)
 	netType, _ := data["net"].(string)
@@ -104,6 +115,23 @@ func parseVMess(raw string) (domain.ProxyConfig, error) {
 	sni, _ := data["sni"].(string)
 	host, _ := data["host"].(string)
 	path, _ := data["path"].(string)
+
+	extra := make(map[string]string)
+	if fp, ok := data["fp"].(string); ok && fp != "" {
+		extra["fp"] = fp
+	}
+	if alpn, ok := data["alpn"].(string); ok && alpn != "" {
+		extra["alpn"] = alpn
+	}
+	if scy, ok := data["scy"].(string); ok && scy != "" {
+		extra["scy"] = scy
+	}
+	if headerType, ok := data["type"].(string); ok && headerType != "" && headerType != "none" {
+		extra["headerType"] = headerType
+	}
+	if aidRaw, ok := data["aid"]; ok {
+		extra["aid"] = strings.TrimSpace(fmt.Sprintf("%v", aidRaw))
+	}
 
 	cfg := domain.ProxyConfig{
 		RawURI:      raw,
@@ -117,7 +145,7 @@ func parseVMess(raw string) (domain.ProxyConfig, error) {
 		Path:        path,
 		Type:        netType,
 		Remark:      ps,
-		ExtraParams: make(map[string]string),
+		ExtraParams: extra,
 	}
 
 	cfg.ID = cfg.ComputeID()
@@ -148,6 +176,11 @@ func parseTrojan(raw string) (domain.ProxyConfig, error) {
 		remark = unescaped
 	}
 
+	pathVal := q.Get("path")
+	if pathVal == "" {
+		pathVal = q.Get("serviceName")
+	}
+
 	cfg := domain.ProxyConfig{
 		RawURI:      raw,
 		Protocol:    domain.ProtocolTrojan,
@@ -157,7 +190,7 @@ func parseTrojan(raw string) (domain.ProxyConfig, error) {
 		Security:    q.Get("security"),
 		SNI:         q.Get("sni"),
 		Host:        q.Get("host"),
-		Path:        q.Get("path"),
+		Path:        pathVal,
 		Type:        q.Get("type"),
 		Remark:      remark,
 		ExtraParams: extra,
@@ -195,16 +228,27 @@ func parseShadowsocks(raw string) (domain.ProxyConfig, error) {
 		server = u.Hostname()
 		port, _ = strconv.Atoi(u.Port())
 	} else {
-		// Format: ss://base64(method:password@host:port)
-		b64Part := strings.TrimPrefix(raw, "ss://")
+		// Format: ss://base64(method:password@host:port)#remark
+		b64Part := raw[len("ss://"):]
 		if idx := strings.Index(b64Part, "#"); idx != -1 {
 			b64Part = b64Part[:idx]
 		}
+		if idx := strings.Index(b64Part, "?"); idx != -1 {
+			b64Part = b64Part[:idx]
+		}
 		if dec, err := decodeBase64Flexible(b64Part); err == nil {
-			decStr := string(dec)
-			subURL, err := url.Parse("ss://" + decStr)
-			if err == nil {
-				return parseShadowsocks(subURL.String() + "#" + u.Fragment)
+			decStr := strings.TrimSpace(string(dec))
+			if atIdx := strings.LastIndex(decStr, "@"); atIdx != -1 {
+				userInfo := decStr[:atIdx]
+				hostPort := decStr[atIdx+1:]
+				if colonIdx := strings.Index(userInfo, ":"); colonIdx != -1 {
+					method = userInfo[:colonIdx]
+					password = userInfo[colonIdx+1:]
+				}
+				if parsedHost, err := url.Parse("ss://" + hostPort); err == nil {
+					server = parsedHost.Hostname()
+					port, _ = strconv.Atoi(parsedHost.Port())
+				}
 			}
 		}
 	}
@@ -245,12 +289,25 @@ func parseSocks5(raw string) (domain.ProxyConfig, error) {
 		remark = unescaped
 	}
 
+	extra := make(map[string]string)
+	var password string
+	if u.User != nil {
+		if user := u.User.Username(); user != "" {
+			extra["username"] = user
+		}
+		if pass, ok := u.User.Password(); ok {
+			password = pass
+		}
+	}
+
 	cfg := domain.ProxyConfig{
-		RawURI:   raw,
-		Protocol: domain.ProtocolSocks5,
-		Server:   u.Hostname(),
-		Port:     port,
-		Remark:   remark,
+		RawURI:      raw,
+		Protocol:    domain.ProtocolSocks5,
+		Server:      u.Hostname(),
+		Port:        port,
+		UUID:        password,
+		Remark:      remark,
+		ExtraParams: extra,
 	}
 	cfg.ID = cfg.ComputeID()
 	return cfg, cfg.Validate()
@@ -264,7 +321,7 @@ func parseHTTP(raw string) (domain.ProxyConfig, error) {
 
 	port, _ := strconv.Atoi(u.Port())
 	if port == 0 {
-		if strings.HasPrefix(raw, "https://") {
+		if strings.HasPrefix(strings.ToLower(raw), "https://") {
 			port = 443
 		} else {
 			port = 80
@@ -276,12 +333,25 @@ func parseHTTP(raw string) (domain.ProxyConfig, error) {
 		remark = unescaped
 	}
 
+	extra := make(map[string]string)
+	var password string
+	if u.User != nil {
+		if user := u.User.Username(); user != "" {
+			extra["username"] = user
+		}
+		if pass, ok := u.User.Password(); ok {
+			password = pass
+		}
+	}
+
 	cfg := domain.ProxyConfig{
-		RawURI:   raw,
-		Protocol: domain.ProtocolHTTP,
-		Server:   u.Hostname(),
-		Port:     port,
-		Remark:   remark,
+		RawURI:      raw,
+		Protocol:    domain.ProtocolHTTP,
+		Server:      u.Hostname(),
+		Port:        port,
+		UUID:        password,
+		Remark:      remark,
+		ExtraParams: extra,
 	}
 	cfg.ID = cfg.ComputeID()
 	return cfg, cfg.Validate()

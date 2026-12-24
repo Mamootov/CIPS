@@ -53,7 +53,14 @@ func (b *RollingLogBuffer) Lines() []string {
 	return out
 }
 
-// GetLogsForPort searches stored lines for mentions of port (or general warnings/errors) and returns the last N lines.
+// Clear resets stored log lines (e.g. between fresh scan sessions).
+func (b *RollingLogBuffer) Clear() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lines = b.lines[:0]
+}
+
+// GetLogsForPort searches stored lines for mentions of port (or general recent warnings/errors) and returns the last N lines.
 func (b *RollingLogBuffer) GetLogsForPort(port int, maxLines int) []string {
 	if maxLines <= 0 {
 		maxLines = 3
@@ -61,21 +68,33 @@ func (b *RollingLogBuffer) GetLogsForPort(port int, maxLines int) []string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	portPattern := fmt.Sprintf(":%d", port)
-	inboundPattern := fmt.Sprintf("inbound-%d", port)
-
 	var matched []string
-	for _, line := range b.lines {
-		if strings.Contains(line, portPattern) || strings.Contains(line, inboundPattern) {
-			matched = append(matched, line)
+	if port > 0 {
+		portPattern := fmt.Sprintf(":%d", port)
+		inboundUnderscore := fmt.Sprintf("inbound_%d", port)
+		outboundUnderscore := fmt.Sprintf("outbound_%d", port)
+		inboundHyphen := fmt.Sprintf("inbound-%d", port)
+
+		for _, line := range b.lines {
+			if strings.Contains(line, portPattern) ||
+				strings.Contains(line, inboundUnderscore) ||
+				strings.Contains(line, outboundUnderscore) ||
+				strings.Contains(line, inboundHyphen) {
+				matched = append(matched, line)
+			}
 		}
 	}
 
-	// If no port-specific line found, capture the last general warning/error lines
+	// If no port-specific line found, capture only the most recent general warning/error lines
+	// that are NOT explicitly scoped to a different inbound/outbound port.
 	if len(matched) == 0 {
 		for i := len(b.lines) - 1; i >= 0 && len(matched) < maxLines; i-- {
 			line := b.lines[i]
-			if strings.Contains(line, "failed") || strings.Contains(line, "error") || strings.Contains(line, "refused") || strings.Contains(line, "Warning") {
+			if strings.Contains(line, "inbound_") || strings.Contains(line, "outbound_") || strings.Contains(line, "inbound-") {
+				continue
+			}
+			lower := strings.ToLower(line)
+			if strings.Contains(lower, "failed") || strings.Contains(lower, "error") || strings.Contains(lower, "refused") || strings.Contains(lower, "warning") {
 				matched = append([]string{line}, matched...)
 			}
 		}

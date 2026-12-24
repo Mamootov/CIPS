@@ -76,9 +76,17 @@ func (p *ClaudeProbe) Evaluate(ctx context.Context, proxyEndpoint string) domain
 	// Additional Anthropic specific regional and WAF signatures
 	if resp != nil {
 		loc := resp.Header.Get("Location")
-		if strings.Contains(loc, "supported-countries") || strings.Contains(loc, "not-supported") {
+		finalReqURL := ""
+		if resp.Request != nil && resp.Request.URL != nil {
+			finalReqURL = resp.Request.URL.String()
+		}
+		if strings.Contains(loc, "supported-countries") || strings.Contains(loc, "not-supported") ||
+			strings.Contains(finalReqURL, "supported-countries") || strings.Contains(finalReqURL, "not-supported") {
 			diag.Layer = domain.LayerTargetService
 			diag.InterceptionType = domain.InterceptGeoRestricted
+			if finalReqURL != "" {
+				diag.FinalURL = finalReqURL
+			}
 			diag.Summary = "Anthropic Claude regional restriction (Redirected to supported-countries)"
 		}
 

@@ -58,3 +58,36 @@ func TestGenerateCleanSubscription(t *testing.T) {
 		t.Errorf("expected Gemini pass tag in remark")
 	}
 }
+
+func TestFilterReportsPresetsAndReadOnly(t *testing.T) {
+	reports := []*domain.ProxyEvaluationReport{
+		{
+			Config:            domain.ProxyConfig{ID: "1", RawURI: "vless://u@1.1.1.1:443#FastDE", Protocol: domain.ProtocolVLESS, Remark: "FastDE"},
+			IsClean:           true,
+			DownloadSpeedMbps: 45.2,
+			IPInfo:            domain.IPEnrichment{CountryCode: "DE", ConnectionType: "Data Center"},
+			ProbeResults:      map[string]domain.ProbeResult{"gemini": {Status: domain.StatusPass}},
+		},
+		{
+			Config:            domain.ProxyConfig{ID: "2", RawURI: "vless://u@2.2.2.2:443#ResUS", Protocol: domain.ProtocolVLESS, Remark: "ResUS"},
+			IsClean:           true,
+			DownloadSpeedMbps: 12.0,
+			IPInfo:            domain.IPEnrichment{CountryCode: "US", ConnectionType: "Residential"},
+			ProbeResults:      map[string]domain.ProbeResult{"chatgpt": {Status: domain.StatusPass}},
+		},
+	}
+
+	if got := FilterReports(reports, "speed", ""); len(got) != 1 || got[0].Config.ID != "1" {
+		t.Errorf("speed filter failed: %+v", got)
+	}
+	if got := FilterReports(reports, "residential", ""); len(got) != 1 || got[0].Config.ID != "2" {
+		t.Errorf("residential filter failed: %+v", got)
+	}
+	if got := FilterReports(reports, "europe", ""); len(got) != 1 || got[0].Config.ID != "1" {
+		t.Errorf("europe filter failed: %+v", got)
+	}
+	_ = GenerateFilteredSubscription(reports, "clean", "")
+	if reports[0].EnrichedURI != "" {
+		t.Errorf("GenerateFilteredSubscription must not mutate report.EnrichedURI under RLock")
+	}
+}

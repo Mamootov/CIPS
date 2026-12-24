@@ -358,6 +358,23 @@ const Cockpit = {
 `
   },
 
+  // Throttled render timers for smooth high-volume SSE updates
+  uiTimers: {
+    kpi: null,
+    table: null,
+    globe: null
+  },
+
+  escapeHTML(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  },
+
   // Initialization Lifecycle
   init() {
     this.setupViewNavigation();
@@ -372,6 +389,12 @@ const Cockpit = {
     this.connectSSE();
     this.hydrateSession();
     this.updateProbeStudioDisplays();
+
+    // Dynamically bind live feed URL to actual host/port (handles port fallback)
+    const feedEl = document.getElementById('sub-feed-url');
+    if (feedEl && window.location && window.location.origin && window.location.origin !== 'null') {
+      feedEl.textContent = `${window.location.origin}/api/export?format=sub&filter=clean`;
+    }
 
     // Check URL hash for initial tab (e.g. #map)
     const initialHash = window.location.hash.replace('#', '');
@@ -404,6 +427,31 @@ const Cockpit = {
     if (capEl) {
       capEl.textContent = `${this.state.speedtestSizeMb || 3} MB (3s Limit)`;
     }
+
+    // Sync toggle switches and probe card visual feedback
+    ['gemini', 'aistudio', 'chatgpt', 'claude', 'speedtest'].forEach(p => {
+      const toggle = document.getElementById(`probe-toggle-${p}`);
+      const isEnabled = this.state.activeProbes.includes(p);
+      if (toggle) toggle.checked = isEnabled;
+
+      const card = document.querySelector(`.probe-card[data-probe="${p}"]`);
+      const statPass = document.getElementById(`stat-${p}-pass`);
+      if (card) {
+        if (isEnabled) {
+          card.classList.remove('probe-disabled');
+          if (statPass) {
+            statPass.textContent = '● Active In Scan';
+            statPass.className = 'stat-pass';
+          }
+        } else {
+          card.classList.add('probe-disabled');
+          if (statPass) {
+            statPass.textContent = '○ Inactive / Bypassed';
+            statPass.className = 'stat-inactive';
+          }
+        }
+      }
+    });
   },
 
   // 1. Tab Router
@@ -429,7 +477,12 @@ const Cockpit = {
       view.classList.toggle('active', match);
     });
 
-    if (tabId === 'map') {
+    if (tabId === 'dashboard') {
+      this.renderTableHeaders();
+      this.renderTable();
+    } else if (tabId === 'probes') {
+      this.updateProbeStudioDisplays();
+    } else if (tabId === 'map') {
       if (!this.globe3D.initialized) {
         this.init3DGlobe();
       } else {
@@ -456,13 +509,30 @@ const Cockpit = {
     const dropZone = document.getElementById('drop-zone');
     const fileInput = document.getElementById('file-input');
     if (dropZone && fileInput) {
+      const readIngestFile = (file) => {
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (re) => this.sendIngestPayload({ text: re.target.result });
+        reader.readAsText(file);
+      };
+
       dropZone.addEventListener('click', () => fileInput.click());
       fileInput.addEventListener('change', (e) => {
-        const file = e.target.files[0];
-        if (file) {
-          const reader = new FileReader();
-          reader.onload = (re) => this.sendIngestPayload(re.target.result);
-          reader.readAsText(file);
+        readIngestFile(e.target.files[0]);
+        e.target.value = '';
+      });
+      dropZone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dropZone.style.borderColor = 'var(--emerald-primary)';
+      });
+      dropZone.addEventListener('dragleave', () => {
+        dropZone.style.borderColor = '';
+      });
+      dropZone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropZone.style.borderColor = '';
+        if (e.dataTransfer?.files?.length) {
+          readIngestFile(e.dataTransfer.files[0]);
         }
       });
     }
@@ -472,17 +542,24 @@ const Cockpit = {
       parseTextBtn.addEventListener('click', () => {
         const raw = document.getElementById('raw-input').value.trim();
         if (raw) {
-          this.sendIngestPayload(raw);
+          this.sendIngestPayload({ text: raw });
         }
       });
     }
 
     const fetchSubBtn = document.getElementById('btn-fetch-sub');
     if (fetchSubBtn) {
-      fetchSubBtn.addEventListener('click', () => {
+      fetchSubBtn.addEventListener('click', async () => {
         const url = document.getElementById('sub-url').value.trim();
-        if (url) {
-          this.sendIngestPayload(url);
+        if (!url) return;
+        const origLabel = fetchSubBtn.textContent;
+        fetchSubBtn.disabled = true;
+        fetchSubBtn.textContent = 'Fetching...';
+        try {
+          await this.sendIngestPayload({ subscription_url: url });
+        } finally {
+          fetchSubBtn.disabled = false;
+          fetchSubBtn.textContent = origLabel;
         }
       });
     }
@@ -547,21 +624,32 @@ const Cockpit = {
     }
   },
 
-  async sendIngestPayload(text) {
+  async sendIngestPayload(payloadOrText) {
+    const bodyObj = typeof payloadOrText === 'string' ? { text: payloadOrText } : payloadOrText;
     try {
       const res = await fetch('/api/ingest', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text })
+        body: JSON.stringify(bodyObj)
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        this.showToast(data.error || `Ingest failed (HTTP ${res.status})`, '⚠️', 4000);
+        return;
+      }
+
       document.getElementById('ingest-modal').classList.remove('open');
       this.resetFiltersToAll();
       await this.hydrateSession();
       this.updateProbeStudioDisplays();
-      this.switchTab('dashboard');
+      this.switchView('dashboard');
+
+      const loaded = data.unique_candidates ?? 0;
+      const parsed = data.total_parsed ?? 0;
+      this.showToast(`Loaded ${loaded} unique nodes (${parsed} parsed)`, '📥');
     } catch (e) {
       console.error('Ingest failed:', e);
+      this.showToast('Ingest request failed. Check network or URL.', '⚠️', 4000);
     }
   },
 
@@ -589,20 +677,26 @@ const Cockpit = {
     }
   },
 
-  // Table Events: Single-Click to Copy Proxy Link
+  // Table Events: Diagnostic Modal Badges & Single-Click to Copy Proxy Link
   setupTableEvents() {
     const tbody = document.getElementById('cockpit-tbody');
     if (tbody) {
       tbody.addEventListener('click', (e) => {
-        // Diagnostic modal badges shouldn't trigger row copy
-        if (e.target.closest('.badge-geo') || e.target.closest('.badge-fail')) return;
-
         const tr = e.target.closest('tr[data-node-id]');
         if (!tr) return;
 
         const nodeId = tr.dataset.nodeId;
         const report = this.state.reports.get(nodeId);
         if (!report || !report.config) return;
+
+        // Diagnostic modal badges open inspector instead of copying row
+        const diagBadge = e.target.closest('[data-diag-probe]');
+        if (diagBadge) {
+          const probeId = diagBadge.dataset.diagProbe;
+          const diag = report.probe_results?.[probeId]?.diagnostic || {};
+          this.openDiagModalObj(probeId, diag);
+          return;
+        }
 
         const uri = report.enriched_uri || report.config.raw_uri;
         if (!uri) return;
@@ -650,7 +744,13 @@ const Cockpit = {
 
     const toast = document.createElement('div');
     toast.className = 'cockpit-toast';
-    toast.innerHTML = `<span style="font-size:15px">${icon}</span><span>${message}</span>`;
+    const iconSpan = document.createElement('span');
+    iconSpan.style.fontSize = '15px';
+    iconSpan.textContent = icon;
+    const msgSpan = document.createElement('span');
+    msgSpan.textContent = message;
+    toast.appendChild(iconSpan);
+    toast.appendChild(msgSpan);
     container.appendChild(toast);
 
     setTimeout(() => {
@@ -704,6 +804,15 @@ const Cockpit = {
         this.syncGlobeNodes();
       });
     }
+
+    const clusterList = document.getElementById('cluster-items-list');
+    if (clusterList) {
+      clusterList.addEventListener('click', (e) => {
+        const item = e.target.closest('[data-cluster-node-id]');
+        if (!item) return;
+        this.selectGlobeNode(item.dataset.clusterNodeId);
+      });
+    }
   },
 
   // 4. Command Dock
@@ -722,7 +831,7 @@ const Cockpit = {
 
     const copyCleanBtn = document.getElementById('dock-btn-copy-clean');
     if (copyCleanBtn) {
-      copyCleanBtn.addEventListener('click', () => this.copyExport('clean'));
+      copyCleanBtn.addEventListener('click', () => this.copyExport('clean', 'raw'));
     }
 
     const resetBtn = document.getElementById('dock-btn-reset');
@@ -745,13 +854,20 @@ const Cockpit = {
     ['gemini', 'aistudio', 'chatgpt', 'claude', 'speedtest'].forEach(probe => {
       const toggle = document.getElementById(`probe-toggle-${probe}`);
       if (toggle) {
+        toggle.checked = this.state.activeProbes.includes(probe);
+
         toggle.addEventListener('change', (e) => {
           if (e.target.checked) {
             if (!this.state.activeProbes.includes(probe)) this.state.activeProbes.push(probe);
           } else {
             this.state.activeProbes = this.state.activeProbes.filter(p => p !== probe);
           }
+          this.updateProbeStudioDisplays();
           this.renderTableHeaders();
+          this.renderTable();
+
+          const label = probe.charAt(0).toUpperCase() + probe.slice(1);
+          this.showToast(`${label} probe ${e.target.checked ? 'enabled' : 'disabled'}`, e.target.checked ? '✅' : '⏸️');
         });
       }
     });
@@ -763,10 +879,29 @@ const Cockpit = {
         const url = document.getElementById('custom-url').value.trim();
         const kw = document.getElementById('custom-keyword').value.trim();
         if (name && url) {
-          this.state.customProbes.push({ name, url, kw });
-          this.state.activeProbes.push(name.toLowerCase());
-          alert(`Added probe: ${name}`);
+          const probeId = name.toLowerCase().replace(/[^a-z0-9]/g, '_');
+          const isStatusCode = /^[1-5]\d{2}$/.test(kw);
+          const customDef = {
+            id: probeId,
+            name: name,
+            target_url: url,
+            method: 'GET',
+            expected_status: isStatusCode ? parseInt(kw, 10) : 200,
+            required_body: isStatusCode ? '' : kw,
+            timeout_ms: this.state.stage2Timeout || 8000,
+            enabled: true
+          };
+          this.state.customProbes.push(customDef);
+          if (!this.state.activeProbes.includes(probeId)) {
+            this.state.activeProbes.push(probeId);
+          }
+          this.showToast(`Added custom probe: ${name}`, '✨');
+          this.updateProbeStudioDisplays();
           this.renderTableHeaders();
+          this.renderTable();
+          document.getElementById('custom-name').value = '';
+          document.getElementById('custom-url').value = '';
+          document.getElementById('custom-keyword').value = '';
         }
       });
     }
@@ -778,28 +913,37 @@ const Cockpit = {
     if (copyFeedBtn) {
       copyFeedBtn.addEventListener('click', () => {
         const url = document.getElementById('sub-feed-url').textContent;
-        navigator.clipboard.writeText(url);
+        this.copyToClipboard(url);
         copyFeedBtn.textContent = '✅ Copied!';
         setTimeout(() => copyFeedBtn.textContent = '📋 Copy Feed URL', 2000);
       });
     }
 
-    document.getElementById('preset-export-all')?.addEventListener('click', () => this.copyExport('clean'));
-    document.getElementById('preset-export-speed')?.addEventListener('click', () => this.copyExport('speed'));
-    document.getElementById('preset-export-res')?.addEventListener('click', () => this.copyExport('residential'));
-    document.getElementById('preset-export-eu')?.addEventListener('click', () => this.copyExport('europe'));
+    document.getElementById('preset-export-all')?.addEventListener('click', () => this.copyExport('clean', 'raw'));
+    document.getElementById('preset-export-speed')?.addEventListener('click', () => this.copyExport('speed', 'raw'));
+    document.getElementById('preset-export-res')?.addEventListener('click', () => this.copyExport('residential', 'raw'));
+    document.getElementById('preset-export-eu')?.addEventListener('click', () => this.copyExport('europe', 'raw'));
 
     document.getElementById('btn-export-base64')?.addEventListener('click', () => this.copyExport('clean', 'sub'));
     document.getElementById('btn-export-raw')?.addEventListener('click', () => this.copyExport('clean', 'raw'));
     document.getElementById('btn-export-json')?.addEventListener('click', () => this.copyExport('clean', 'json'));
   },
 
-  async copyExport(filterType, format = 'sub') {
+  async copyExport(filterType, format = 'raw') {
     try {
-      const res = await fetch(`/api/export?format=${format}&filter=${filterType}`);
+      const res = await fetch(`/api/export?format=${encodeURIComponent(format)}&filter=${encodeURIComponent(filterType)}`);
+      if (!res.ok) {
+        this.showToast(`Export failed (HTTP ${res.status})`, '⚠️');
+        return;
+      }
       const text = await res.text();
+      if (!text.trim() || text.trim() === '{}') {
+        this.showToast(`No matching "${filterType}" nodes available to export`, 'ℹ️');
+        return;
+      }
       await this.copyToClipboard(text);
-      this.showToast(`Copied ${filterType} export (${format.toUpperCase()}) to clipboard!`, '📦');
+      const fmtLabel = format === 'sub' ? 'BASE64' : format.toUpperCase();
+      this.showToast(`Copied ${filterType} export (${fmtLabel}) to clipboard!`, '📦');
     } catch (e) {
       console.error('Export failed:', e);
       this.showToast('Export failed. Check console.', '⚠️');
@@ -836,12 +980,32 @@ const Cockpit = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
+      if (res.status === 409) {
+        this.state.scanRunning = true;
+        this.updateDockScanUI();
+        this.showToast('A scan is already running', 'ℹ️');
+        return;
+      }
       if (res.ok) {
         this.state.scanRunning = true;
         this.updateDockScanUI();
+
+        // Reset local node probe results to show fresh audit progress
+        this.state.reports.forEach(r => {
+          r.state = 'QUEUED';
+          r.probe_results = {};
+          r.is_clean = false;
+          r.download_speed_mbps = 0;
+        });
+        this.renderTableHeaders();
+        this.renderTable();
+      } else {
+        const errText = await res.text().catch(() => '');
+        this.showToast(errText || `Failed to start scan (HTTP ${res.status})`, '⚠️');
       }
     } catch (e) {
       console.error('Scan start failed:', e);
+      this.showToast('Scan start failed. Check console.', '⚠️');
     }
   },
 
@@ -900,6 +1064,32 @@ const Cockpit = {
     }
   },
 
+  scheduleKPIUpdate() {
+    if (this.uiTimers.kpi) return;
+    this.uiTimers.kpi = setTimeout(() => {
+      this.uiTimers.kpi = null;
+      this.updateCountersAndKPIs();
+    }, 120);
+  },
+
+  scheduleTableRender() {
+    if (this.uiTimers.table) return;
+    this.uiTimers.table = setTimeout(() => {
+      this.uiTimers.table = null;
+      this.renderTable();
+    }, 150);
+  },
+
+  scheduleGlobeSync() {
+    if (this.uiTimers.globe) return;
+    this.uiTimers.globe = setTimeout(() => {
+      this.uiTimers.globe = null;
+      if (this.state.activeTab === 'map') {
+        this.syncGlobeNodes();
+      }
+    }, 200);
+  },
+
   // SSE: LISTEN TO BOTH NAMED EVENTS ('item_update', 'stats', 'scan_complete') AND DEFAULT ONMESSAGE
   connectSSE() {
     const evtSource = new EventSource('/api/stream');
@@ -909,12 +1099,12 @@ const Cockpit = {
         const report = JSON.parse(event.data);
         if (report && report.config) {
           this.state.reports.set(report.config.id, report);
-          this.updateCountersAndKPIs();
+          this.scheduleKPIUpdate();
           this.updateRow(report);
 
-          // If on Map view, update 3D Globe and 2D traffic map in real time!
+          // If on Map view, sync 3D Globe and 2D traffic map smoothly (throttled)
           if (this.state.activeTab === 'map') {
-            this.syncGlobeNodes();
+            this.scheduleGlobeSync();
           }
         }
       } catch (e) {
@@ -938,6 +1128,11 @@ const Cockpit = {
     evtSource.addEventListener('scan_complete', (event) => {
       this.state.scanRunning = false;
       this.updateDockScanUI();
+      this.updateCountersAndKPIs();
+      this.renderTable();
+      if (this.state.activeTab === 'map') {
+        this.syncGlobeNodes();
+      }
     });
 
     evtSource.onmessage = (event) => {
@@ -945,7 +1140,7 @@ const Cockpit = {
         const payload = JSON.parse(event.data);
         if (payload.type === 'ITEM_UPDATE' && payload.report) {
           this.state.reports.set(payload.report.config.id, payload.report);
-          this.updateCountersAndKPIs();
+          this.scheduleKPIUpdate();
           this.updateRow(payload.report);
         }
       } catch (e) {}
@@ -960,14 +1155,24 @@ const Cockpit = {
   updateCountersAndKPIs() {
     const total = this.state.reports.size;
     let clean = 0, geo = 0, rate = 0, fail = 0;
-    let speedSum = 0, speedCount = 0;
+    let speedSum = 0, speedCount = 0, peakSpeed = 0;
+    let speedPresetCount = 0, resPresetCount = 0, euPresetCount = 0;
+    let sampleCleanReport = null;
     const latencies = [];
 
     this.state.reports.forEach(r => {
-      if (r.is_clean) clean++;
+      if (r.is_clean) {
+        clean++;
+        if (!sampleCleanReport) sampleCleanReport = r;
+        if (r.download_speed_mbps > 30) speedPresetCount++;
+        if (r.ip_info?.connection_type === 'Residential') resPresetCount++;
+        const cc = (r.ip_info?.country_code || '').toUpperCase();
+        if (cc === 'DE' || cc === 'NL') euPresetCount++;
+      }
       if (r.download_speed_mbps > 0) {
         speedSum += r.download_speed_mbps;
         speedCount++;
+        if (r.download_speed_mbps > peakSpeed) peakSpeed = r.download_speed_mbps;
       }
 
       let hasGeo = false, hasRate = false, hasFail = false;
@@ -984,9 +1189,11 @@ const Cockpit = {
           }
         });
       }
-      if (hasGeo) geo++;
-      else if (hasRate) rate++;
-      else if (hasFail || (!r.is_clean && r.state === 'COMPLETE')) fail++;
+      if (!r.is_clean) {
+        if (hasGeo) geo++;
+        else if (hasRate) rate++;
+        else if (hasFail || r.state === 'COMPLETE' || r.state === 'STAGE1_DEAD') fail++;
+      }
     });
 
     latencies.sort((a, b) => a - b);
@@ -999,6 +1206,8 @@ const Cockpit = {
     document.getElementById('kpi-clean-count').innerHTML = `${clean} <span class="kpi-denom">/ ${total}</span>`;
     document.getElementById('kpi-yield-percent').textContent = `▲ ${yieldPct}% Unrestricted AI Access`;
     document.getElementById('kpi-avg-speed').innerHTML = `${avgSpeed} <span class="kpi-denom">Mbps</span>`;
+    const peakEl = document.getElementById('kpi-peak-speed');
+    if (peakEl) peakEl.textContent = `▲ Peak ${peakSpeed.toFixed(1)} Mbps (Cloudflare)`;
     document.getElementById('kpi-p50').innerHTML = `${p50} <span class="kpi-denom">ms</span>`;
     document.getElementById('kpi-p95').textContent = `p95: ${p95} ms · Jitter: ±${Math.round(p95 * 0.08)}ms`;
 
@@ -1007,13 +1216,18 @@ const Cockpit = {
       document.getElementById('bar-seg-geo').style.width = `${(geo / total) * 100}%`;
       document.getElementById('bar-seg-rate').style.width = `${(rate / total) * 100}%`;
       document.getElementById('bar-seg-fail').style.width = `${(fail / total) * 100}%`;
+    } else {
+      document.getElementById('bar-seg-clean').style.width = '0%';
+      document.getElementById('bar-seg-geo').style.width = '0%';
+      document.getElementById('bar-seg-rate').style.width = '0%';
+      document.getElementById('bar-seg-fail').style.width = '0%';
     }
 
     // Watchdog: If all ingested nodes have finished, ensure scanRunning is reset to false
     if (this.state.scanRunning && total > 0) {
       let allDone = true;
       for (const r of this.state.reports.values()) {
-        if (r.state !== 'COMPLETE') {
+        if (r.state !== 'COMPLETE' && r.state !== 'STAGE1_DEAD' && r.state !== 'CANCELLED') {
           allDone = false;
           break;
         }
@@ -1035,6 +1249,19 @@ const Cockpit = {
     if (document.getElementById('filter-error-cnt')) document.getElementById('filter-error-cnt').textContent = fail;
     if (document.getElementById('dock-clean-count')) document.getElementById('dock-clean-count').textContent = clean;
     if (document.getElementById('preset-clean-count')) document.getElementById('preset-clean-count').textContent = `${clean} Nodes`;
+    if (document.getElementById('preset-speed-count')) document.getElementById('preset-speed-count').textContent = `${speedPresetCount} Nodes`;
+    if (document.getElementById('preset-res-count')) document.getElementById('preset-res-count').textContent = `${resPresetCount} Nodes`;
+    if (document.getElementById('preset-eu-count')) document.getElementById('preset-eu-count').textContent = `${euPresetCount} Nodes`;
+
+    const remarkSampleEl = document.getElementById('smart-remark-sample');
+    if (remarkSampleEl && sampleCleanReport?.enriched_uri) {
+      const hashIdx = sampleCleanReport.enriched_uri.indexOf('#');
+      if (hashIdx !== -1) {
+        try {
+          remarkSampleEl.textContent = decodeURIComponent(sampleCleanReport.enriched_uri.slice(hashIdx + 1));
+        } catch (e) {}
+      }
+    }
 
     // Dynamic Globe & Dashboard Filter Pills Update
     this.updateGlobeFilterPills();
@@ -1078,7 +1305,7 @@ const Cockpit = {
     countryCounts.forEach((count, cc) => {
       const geo = this.countryGeoDefaults[cc] || { name: cc, flag: '🌐' };
       const isActive = this.state.filter.country === cc;
-      pillsHtml += `<button class="pill ${isActive ? 'active' : ''}" data-filter-country="${cc}">${geo.flag} ${geo.name} (${count})</button>`;
+      pillsHtml += `<button class="pill ${isActive ? 'active' : ''}" data-filter-country="${this.escapeHTML(cc)}">${this.escapeHTML(geo.flag)} ${this.escapeHTML(geo.name)} (${count})</button>`;
     });
 
     countryContainer.innerHTML = pillsHtml;
@@ -1108,7 +1335,7 @@ const Cockpit = {
     countryCounts.forEach((count, cc) => {
       const geo = this.countryGeoDefaults[cc] || { name: cc, flag: '🌐' };
       const isActive = this.state.globeFilter === cc;
-      html += `<button class="filter-pill ${isActive ? 'active' : ''}" data-globe-filter="${cc}">${geo.flag} ${geo.name} (${count})</button>`;
+      html += `<button class="filter-pill ${isActive ? 'active' : ''}" data-globe-filter="${this.escapeHTML(cc)}">${this.escapeHTML(geo.flag)} ${this.escapeHTML(geo.name)} (${count})</button>`;
     });
 
     if (resCount > 0) {
@@ -1134,7 +1361,7 @@ const Cockpit = {
 
     this.state.activeProbes.forEach(p => {
       if (p === 'speedtest') return;
-      const label = p.charAt(0).toUpperCase() + p.slice(1);
+      const label = this.escapeHTML(p.charAt(0).toUpperCase() + p.slice(1));
       html += `<th>${label}</th>`;
     });
 
@@ -1217,9 +1444,10 @@ const Cockpit = {
     tbody.innerHTML = filtered.map((r, idx) => this.generateRowHTML(r, idx + 1)).join('');
   },
 
-  // DYNAMIC ROW HTML: NO HARDCODED GERMAN FLAG/NAME!
+  // DYNAMIC ROW HTML: XSS-SAFE & NO HARDCODED GERMAN FLAG/NAME!
   generateRowHTML(r, idx) {
-    const protoClass = `proto-${(r.config.protocol || 'vless').toLowerCase()}`;
+    const rawProto = (r.config.protocol || 'vless').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    const protoClass = `proto-${rawProto === 'shadowsocks' ? 'ss' : rawProto}`;
     
     let flag = '🌐';
     let destText = '<span style="color:var(--text-muted)">Awaiting probe...</span>';
@@ -1228,39 +1456,46 @@ const Cockpit = {
 
     if (r.ip_info && r.ip_info.country_code) {
       flag = this.getCountryFlag(r.ip_info.country_code);
-      const city = r.ip_info.city || r.ip_info.country_name || r.ip_info.country_code;
-      destText = `${flag} ${city}`;
-      ispText = `${flag} ${r.ip_info.isp || 'Unknown'}`;
+      const city = this.escapeHTML(r.ip_info.city || r.ip_info.country_name || r.ip_info.country_code);
+      const isp = this.escapeHTML(r.ip_info.isp || 'Unknown');
+      destText = `${this.escapeHTML(flag)} ${city}`;
+      ispText = `${this.escapeHTML(flag)} ${isp}`;
       isRes = r.ip_info.connection_type === 'Residential';
     } else if (r.state === 'STAGE1_DEAD') {
       destText = '<span style="color:var(--rose-error)">✗ Unreachable</span>';
       ispText = '<span style="color:var(--rose-error)">Ping Handshake Failed</span>';
     } else if (r.state === 'STAGE2_PROBING') {
-      destText = '<span style="color:var(--sky-accent)">⚡ Probing Corridor...</span>';
-      ispText = '<span style="color:var(--sky-accent)">Testing Probes...</span>';
+      destText = '<span style="color:var(--cyan-accent)">⚡ Probing Corridor...</span>';
+      ispText = '<span style="color:var(--cyan-accent)">Testing Probes...</span>';
     } else if (r.state === 'COMPLETE') {
       destText = '<span style="color:var(--rose-error)">✗ Blocked Host</span>';
       ispText = '<span style="color:var(--rose-error)">Tunnel / Port Error</span>';
     }
 
     const connBadge = r.ip_info?.connection_type ? `<span class="conn-tag ${isRes ? 'res' : 'dc'}">${isRes ? '🏠 RES' : '🏢 DC'}</span>` : '';
+    const safeId = this.escapeHTML(r.config.id);
+    const safeRemark = this.escapeHTML(r.config.remark || r.config.server);
+    const safeOriginFlag = this.escapeHTML(this.state.origin.flag);
+    const safeOriginCity = this.escapeHTML(this.state.origin.city);
+    const safeProtoLabel = this.escapeHTML((r.config.protocol || 'VLESS').toUpperCase());
+    const safeExitIP = this.escapeHTML(r.ip_info?.exit_ip || r.config.server);
 
     let html = `
-      <tr data-node-id="${r.config.id}">
+      <tr data-node-id="${safeId}">
         <td style="color:var(--text-muted); font-family:var(--font-mono)">${String(idx).padStart(2, '0')}</td>
         <td>
           <div class="node-cell">
             <div class="node-remark-row">
-              <span class="node-remark">${r.config.remark || r.config.server}</span>
+              <span class="node-remark">${safeRemark}</span>
               <button class="btn-copy-node" title="Click row or button to copy config">📋 Copy</button>
             </div>
-            <span class="route-corridor">${this.state.origin.flag} ${this.state.origin.city} <span class="corridor-arrow">──────▶</span> ${destText}</span>
+            <span class="route-corridor">${safeOriginFlag} ${safeOriginCity} <span class="corridor-arrow">──────▶</span> ${destText}</span>
           </div>
         </td>
-        <td><span class="proto-tag ${protoClass}">${(r.config.protocol || 'VLESS').toUpperCase()}</span></td>
+        <td><span class="proto-tag ${protoClass}">${safeProtoLabel}</span></td>
         <td>
           <div class="ip-isp-cell">
-            <span class="ip-text">${r.ip_info?.exit_ip || r.config.server}</span>
+            <span class="ip-text">${safeExitIP}</span>
             <span class="isp-text">${ispText} ${connBadge}</span>
           </div>
         </td>
@@ -1282,9 +1517,9 @@ const Cockpit = {
     } else if (r.state === 'STAGE1_DEAD') {
       statusText = '<span style="color:var(--rose-error)">✗ Dead (Ping Fail)</span>';
     } else if (r.state === 'STAGE2_PROBING') {
-      statusText = '<span style="color:var(--sky-accent)">⚡ Probing AI...</span>';
+      statusText = '<span style="color:var(--cyan-accent)">⚡ Probing AI...</span>';
     } else if (r.state === 'STAGE1_HANDSHAKE') {
-      statusText = '<span style="color:var(--sky-accent)">📡 Pinging...</span>';
+      statusText = '<span style="color:var(--cyan-accent)">📡 Pinging...</span>';
     }
 
     html += `
@@ -1298,7 +1533,7 @@ const Cockpit = {
   renderBadge(res, state) {
     if (!res) {
       if (state === 'STAGE2_PROBING') {
-        return '<span class="badge-probing" style="color:var(--sky-accent); font-size:10.5px; font-weight:600;">⏳ Testing...</span>';
+        return '<span class="badge-probing" style="color:var(--cyan-accent); font-size:10.5px; font-weight:600;">⏳ Testing...</span>';
       }
       if (state === 'STAGE1_DEAD') {
         return '<span class="badge-fail" style="opacity:0.6;">✗ Offline</span>';
@@ -1306,29 +1541,35 @@ const Cockpit = {
       return '<span class="badge-idle">-</span>';
     }
     if (res.status === 'PASS') {
-      return `<span class="badge-pass">● 200 OK · ${res.latency_ms}ms</span>`;
+      return `<span class="badge-pass">● 200 OK · ${Number(res.latency_ms) || 0}ms</span>`;
     }
+    const safeProbeId = this.escapeHTML(res.probe_id);
     if (res.diagnostic?.interception_type === 'GEO_RESTRICTED') {
-      return `<span class="badge-geo" onclick="Cockpit.openDiagModal('${res.probe_id}', '${encodeURIComponent(JSON.stringify(res.diagnostic))}')">🌍 Geoblock</span>`;
+      return `<span class="badge-geo" data-diag-probe="${safeProbeId}">🌍 Geoblock</span>`;
     }
     if (res.diagnostic?.interception_type === 'BAD_REALITY_KEY') {
-      return `<span class="badge-fail" onclick="Cockpit.openDiagModal('${res.probe_id}', '${encodeURIComponent(JSON.stringify(res.diagnostic))}')">⚠️ Bad Reality</span>`;
+      return `<span class="badge-fail" data-diag-probe="${safeProbeId}">⚠️ Bad Reality</span>`;
     }
-    return `<span class="badge-fail" onclick="Cockpit.openDiagModal('${res.probe_id}', '${encodeURIComponent(JSON.stringify(res.diagnostic || {}))}')">✗ Block / Err</span>`;
+    return `<span class="badge-fail" data-diag-probe="${safeProbeId}">✗ Block / Err</span>`;
+  },
+
+  openDiagModalObj(probeId, diag) {
+    const d = diag || {};
+    document.getElementById('modal-service').textContent = probeId || '-';
+    document.getElementById('modal-http').textContent = d.http_status || '-';
+    document.getElementById('modal-interception').textContent = d.interception_type || '-';
+    document.getElementById('modal-layer').textContent = d.layer || '-';
+    document.getElementById('modal-url').textContent = d.final_url || '-';
+    document.getElementById('modal-ray').textContent = d.ray_id || '-';
+    document.getElementById('modal-summary').textContent = d.summary || '-';
+    document.getElementById('modal-engine-log').textContent = d.engine_log || 'No core stderr log recorded for this connection';
+    document.getElementById('diag-modal').classList.add('open');
   },
 
   openDiagModal(probeId, encodedDiag) {
     try {
       const diag = JSON.parse(decodeURIComponent(encodedDiag));
-      document.getElementById('modal-service').textContent = probeId;
-      document.getElementById('modal-http').textContent = diag.http_status || '-';
-      document.getElementById('modal-interception').textContent = diag.interception_type || '-';
-      document.getElementById('modal-layer').textContent = diag.layer || '-';
-      document.getElementById('modal-url').textContent = diag.final_url || '-';
-      document.getElementById('modal-ray').textContent = diag.ray_id || '-';
-      document.getElementById('modal-summary').textContent = diag.summary || '-';
-      document.getElementById('modal-engine-log').textContent = diag.engine_log || 'No core stderr log recorded for this connection';
-      document.getElementById('diag-modal').classList.add('open');
+      this.openDiagModalObj(probeId, diag);
     } catch (e) {}
   },
 
@@ -1343,11 +1584,19 @@ const Cockpit = {
   },
 
   updateRow(report) {
-    const tr = document.querySelector(`tr[data-node-id="${report.config.id}"]`);
+    const hasActiveFilter = this.state.filter.status !== 'all' || !!this.state.filter.country || !!this.state.filter.searchQuery;
+    if (hasActiveFilter) {
+      // Throttled full re-filter/re-sort avoids O(N^2) DOM thrashing during large scans
+      this.scheduleTableRender();
+      return;
+    }
+
+    const tr = document.querySelector(`tr[data-node-id="${CSS.escape(report.config.id)}"]`);
     if (tr) {
-      tr.outerHTML = this.generateRowHTML(report, 1);
+      const idx = Array.from(tr.parentNode.children).indexOf(tr) + 1;
+      tr.outerHTML = this.generateRowHTML(report, idx > 0 ? idx : 1);
     } else {
-      this.renderTable();
+      this.scheduleTableRender();
     }
   },
 
@@ -1482,7 +1731,15 @@ const Cockpit = {
     if (!this.globe3D.initialized) return;
     const { globeGroup, globeRadius } = this.globe3D;
 
-    this.globe3D.nodeMeshes.forEach(m => globeGroup.remove(m));
+    // Properly dispose WebGL geometries & materials to prevent GPU memory leaks during large scans
+    this.globe3D.nodeMeshes.forEach(m => {
+      globeGroup.remove(m);
+      if (m.geometry) m.geometry.dispose();
+      if (m.material) {
+        if (Array.isArray(m.material)) m.material.forEach(mat => mat.dispose());
+        else m.material.dispose();
+      }
+    });
     this.globe3D.nodeMeshes = [];
 
     // Dynamic Origin Position (Auto-detected Host Egress)
@@ -1614,11 +1871,14 @@ const Cockpit = {
     list.innerHTML = reports.slice(0, 8).map(r => {
       const isSel = r.config.id === this.state.selectedNodeId;
       const speed = r.download_speed_mbps > 0 ? `${r.download_speed_mbps.toFixed(0)} Mbps` : '-';
+      const safeId = this.escapeHTML(r.config.id);
+      const safeTitle = this.escapeHTML(r.config.remark || r.config.server);
+      const safeSub = `${this.escapeHTML(r.ip_info?.exit_ip || '-')} · ${this.escapeHTML(r.ip_info?.isp || 'Unknown')}`;
       return `
-        <div class="cluster-node-item ${isSel ? 'selected' : ''}" onclick="Cockpit.selectGlobeNode('${r.config.id}')">
+        <div class="cluster-node-item ${isSel ? 'selected' : ''}" data-cluster-node-id="${safeId}">
           <div>
-            <div style="font-weight:600; color:#fff;">${r.config.remark || r.config.server}</div>
-            <div style="font-size:10px; color:var(--text-muted); font-family:var(--font-mono);">${r.ip_info?.exit_ip || '-'} · ${r.ip_info?.isp || 'Unknown'}</div>
+            <div style="font-weight:600; color:#fff;">${safeTitle}</div>
+            <div style="font-size:10px; color:var(--text-muted); font-family:var(--font-mono);">${safeSub}</div>
           </div>
           <div style="color:${r.is_clean ? '#34d399' : '#fb7185'}; font-weight:700; font-family:var(--font-mono);">${speed}</div>
         </div>
@@ -1738,9 +1998,9 @@ const Cockpit = {
     if (chipsEl && r.probe_results) {
       chipsEl.innerHTML = Object.entries(r.probe_results).map(([k, pr]) => {
         if (k === 'speedtest' || k === 'ipleak') return '';
-        const name = k.charAt(0).toUpperCase() + k.slice(1);
+        const name = this.escapeHTML(k.charAt(0).toUpperCase() + k.slice(1));
         const pass = pr.status === 'PASS';
-        return `<div class="ai-chip" style="color: ${pass ? '#34d399' : '#fb7185'}"><span>${name}</span><span class="latency">${pass ? pr.latency_ms + 'ms' : 'ERR'}</span></div>`;
+        return `<div class="ai-chip" style="color: ${pass ? '#34d399' : '#fb7185'}"><span>${name}</span><span class="latency">${pass ? (Number(pr.latency_ms) || 0) + 'ms' : 'ERR'}</span></div>`;
       }).join('');
     }
 

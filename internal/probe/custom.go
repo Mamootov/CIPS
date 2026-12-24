@@ -116,47 +116,48 @@ func (p *CustomProbe) Evaluate(ctx context.Context, proxyEndpoint string) domain
 	}
 
 	if resp.StatusCode != expectedStatus {
+		diag.Layer = domain.LayerTargetService
+		diag.HTTPStatus = resp.StatusCode
+		diag.Summary = fmt.Sprintf("HTTP status %d does not match expected %d", resp.StatusCode, expectedStatus)
 		return domain.ProbeResult{
 			ProbeID:      p.ID(),
 			ProbeName:    p.Name(),
 			Status:       domain.StatusFail,
 			HTTPCode:     resp.StatusCode,
 			LatencyMs:    latency,
-			ErrorMessage: fmt.Sprintf("HTTP status %d does not match expected %d", resp.StatusCode, expectedStatus),
+			ErrorMessage: diag.Summary,
+			Diagnostic:   &diag,
 		}
 	}
 
 	if p.def.RequiredBody != "" {
-		bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-		if err != nil {
-			return domain.ProbeResult{
-				ProbeID:      p.ID(),
-				ProbeName:    p.Name(),
-				Status:       domain.StatusFail,
-				HTTPCode:     resp.StatusCode,
-				LatencyMs:    latency,
-				ErrorMessage: "failed to read response body",
+		matched, matchErr := regexp.Match(p.def.RequiredBody, bodyBytes)
+		if matchErr != nil || !matched {
+			diag.Layer = domain.LayerTargetService
+			diag.HTTPStatus = resp.StatusCode
+			if matchErr != nil {
+				diag.Summary = fmt.Sprintf("invalid required body regex: %v", matchErr)
+			} else {
+				diag.Summary = "required body token assertion failed"
 			}
-		}
-
-		matched, err := regexp.Match(p.def.RequiredBody, bodyBytes)
-		if err != nil || !matched {
 			return domain.ProbeResult{
 				ProbeID:      p.ID(),
 				ProbeName:    p.Name(),
 				Status:       domain.StatusFail,
 				HTTPCode:     resp.StatusCode,
 				LatencyMs:    latency,
-				ErrorMessage: "required body token assertion failed",
+				ErrorMessage: diag.Summary,
+				Diagnostic:   &diag,
 			}
 		}
 	}
 
 	return domain.ProbeResult{
-		ProbeID:   p.ID(),
-		ProbeName: p.Name(),
-		Status:    domain.StatusPass,
-		HTTPCode:  resp.StatusCode,
-		LatencyMs: latency,
+		ProbeID:    p.ID(),
+		ProbeName:  p.Name(),
+		Status:     domain.StatusPass,
+		HTTPCode:   resp.StatusCode,
+		LatencyMs:  latency,
+		Diagnostic: &diag,
 	}
 }

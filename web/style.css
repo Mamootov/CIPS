@@ -991,9 +991,20 @@ canvas#globe-canvas {
   transition: all 0.2s ease;
 }
 
+.probe-card.probe-disabled {
+  opacity: 0.45;
+  border-color: rgba(255, 255, 255, 0.04);
+  filter: grayscale(0.5);
+}
+
 .probe-card:hover {
   border-color: rgba(16, 185, 129, 0.3);
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+}
+
+.stat-inactive {
+  color: var(--text-muted) !important;
+  font-size: 11px;
 }
 
 .card-top {

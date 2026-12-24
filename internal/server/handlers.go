@@ -2,14 +2,17 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"cips/internal/domain"
+	"cips/internal/engine"
 	"cips/internal/exporter"
 	"cips/internal/ingestion"
 	"cips/internal/pipeline"
@@ -58,9 +61,13 @@ func (sc *ServerContext) UpdateReport(report *domain.ProxyEvaluationReport) {
 	if report == nil {
 		return
 	}
+	cloned := report.Clone()
+	if cloned.IsClean && cloned.EnrichedURI == "" {
+		cloned.EnrichedURI = exporter.EnrichProxyRemark(cloned)
+	}
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	sc.reports[report.Config.ID] = report.Clone()
+	sc.reports[cloned.Config.ID] = cloned
 }
 
 // HandleIngest processes file uploads, pasted text, or subscription URLs.
@@ -104,12 +111,13 @@ func (sc *ServerContext) HandleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if payload.SubscriptionURL != "" {
-			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 			defer cancel()
 
 			cfgs, total, err := ingestion.FetchSubscription(ctx, payload.SubscriptionURL)
 			if err != nil {
 				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
 				_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
 				return
 			}
@@ -151,6 +159,15 @@ func (sc *ServerContext) HandleScanStart(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if sc.orchestrator.IsRunning() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": "a scan is already in progress",
+		})
+		return
+	}
+
 	var req struct {
 		Concurrency     int                      `json:"concurrency"`
 		Stage1TimeoutMs int                      `json:"stage1_timeout_ms"`
@@ -164,6 +181,16 @@ func (sc *ServerContext) HandleScanStart(w http.ResponseWriter, r *http.Request)
 
 	if req.Stage2TimeoutMs <= 0 {
 		req.Stage2TimeoutMs = 8000
+	}
+
+	sc.mu.RLock()
+	candidates := make([]domain.ProxyConfig, len(sc.candidates))
+	copy(candidates, sc.candidates)
+	sc.mu.RUnlock()
+
+	if len(candidates) == 0 {
+		http.Error(w, "no candidates to scan", http.StatusBadRequest)
+		return
 	}
 
 	if req.Concurrency > 0 {
@@ -183,23 +210,23 @@ func (sc *ServerContext) HandleScanStart(w http.ResponseWriter, r *http.Request)
 	speedP := probe.NewSpeedtestProbe(req.SpeedtestBytes, 3000)
 	sc.orchestrator.SetSpeedOptions(req.EnableSpeedtest, speedP)
 
-	sc.mu.RLock()
-	candidates := make([]domain.ProxyConfig, len(sc.candidates))
-	copy(candidates, sc.candidates)
-	sc.mu.RUnlock()
-
-	if len(candidates) == 0 {
-		http.Error(w, "no candidates to scan", http.StatusBadRequest)
-		return
-	}
+	// Clear stale Xray stderr logs from previous sessions to prevent diagnostic cross-contamination
+	engine.GlobalEngineLog.Clear()
 
 	go func() {
-		reports, _ := sc.orchestrator.Execute(context.Background(), candidates)
+		reports, err := sc.orchestrator.Execute(context.Background(), candidates)
+		if err != nil && err != context.Canceled {
+			return
+		}
 
 		sc.mu.Lock()
 		for _, rep := range reports {
 			if rep != nil && rep.Config.ID != "" {
-				sc.reports[rep.Config.ID] = rep
+				cloned := rep.Clone()
+				if cloned.IsClean && cloned.EnrichedURI == "" {
+					cloned.EnrichedURI = exporter.EnrichProxyRemark(cloned)
+				}
+				sc.reports[cloned.Config.ID] = cloned
 			}
 		}
 		sc.mu.Unlock()
@@ -226,27 +253,45 @@ func (sc *ServerContext) HandleScanCancel(w http.ResponseWriter, r *http.Request
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "cancelled"})
 }
 
-// HandleExport returns clean subscription text or JSON telemetry.
+// HandleExport returns clean subscription text (raw or Base64) or JSON telemetry with optional filters.
 func (sc *ServerContext) HandleExport(w http.ResponseWriter, r *http.Request) {
 	sc.mu.RLock()
 	defer sc.mu.RUnlock()
 
-	format := r.URL.Query().Get("format")
-	requiredProbe := r.URL.Query().Get("required_probe")
-
-	if format == "json" {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=cips-session-%d.json", time.Now().Unix()))
-		_ = json.NewEncoder(w).Encode(sc.reports)
-		return
-	}
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	filterType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("filter")))
+	requiredProbe := strings.TrimSpace(r.URL.Query().Get("required_probe"))
 
 	reportList := make([]*domain.ProxyEvaluationReport, 0, len(sc.reports))
 	for _, rep := range sc.reports {
 		reportList = append(reportList, rep)
 	}
 
-	subContent := exporter.GenerateCleanSubscription(reportList, requiredProbe)
+	if format == "json" {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=cips-session-%d.json", time.Now().Unix()))
+		if filterType != "" && filterType != "all" {
+			filtered := exporter.FilterReports(reportList, filterType, requiredProbe)
+			filteredMap := make(map[string]*domain.ProxyEvaluationReport, len(filtered))
+			for _, rep := range filtered {
+				filteredMap[rep.Config.ID] = rep
+			}
+			_ = json.NewEncoder(w).Encode(filteredMap)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(sc.reports)
+		return
+	}
+
+	subContent := exporter.GenerateFilteredSubscription(reportList, filterType, requiredProbe)
+
+	if format == "sub" || format == "base64" {
+		encoded := base64.StdEncoding.EncodeToString([]byte(subContent))
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=clean_sub_b64_%d.txt", time.Now().Unix()))
+		_, _ = w.Write([]byte(encoded))
+		return
+	}
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=clean_sub_%d.txt", time.Now().Unix()))
@@ -302,6 +347,8 @@ func (sc *ServerContext) HandleReset(w http.ResponseWriter, r *http.Request) {
 	sc.candidates = nil
 	sc.reports = make(map[string]*domain.ProxyEvaluationReport)
 	sc.mu.Unlock()
+
+	engine.GlobalEngineLog.Clear()
 
 	sc.broadcaster.BroadcastStats(domain.ScanSessionStats{
 		TotalIngested: 0,

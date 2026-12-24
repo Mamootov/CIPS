@@ -108,25 +108,22 @@ func runApplication(cmd *cobra.Command, args []string) {
 		return
 	}
 
-	// 5. Interactive Web Dashboard Mode
-	callbacks := pipeline.OrchestratorCallbacks{}
-	orch := pipeline.NewOrchestrator(xrayEngine, probes, concurrency, pingTimeout, probeTimeout, callbacks)
-
+	// 5. Interactive Web Dashboard Mode (constructed once; callbacks wired via SetCallbacks)
+	orch := pipeline.NewOrchestrator(xrayEngine, probes, concurrency, pingTimeout, probeTimeout, pipeline.OrchestratorCallbacks{})
 	srv := server.NewServer(orch, web.Assets)
 
-	// Wire live broadcaster callbacks
-	orchCallbacks := pipeline.OrchestratorCallbacks{
+	orch.SetCallbacks(pipeline.OrchestratorCallbacks{
 		OnStatsUpdate: func(stats domain.ScanSessionStats) {
 			srv.Broadcaster().BroadcastStats(stats)
 		},
 		OnItemUpdate: func(report *domain.ProxyEvaluationReport) {
+			if report != nil && report.IsClean && report.EnrichedURI == "" {
+				report.EnrichedURI = exporter.EnrichProxyRemark(report)
+			}
 			srv.Context().UpdateReport(report)
 			srv.Broadcaster().BroadcastItemUpdate(report)
 		},
-	}
-	// Re-construct with wired callbacks
-	orch = pipeline.NewOrchestrator(xrayEngine, probes, concurrency, pingTimeout, probeTimeout, orchCallbacks)
-	srv = server.NewServer(orch, web.Assets)
+	})
 
 	boundPort, err := srv.ListenWithFallback(port)
 	if err != nil {

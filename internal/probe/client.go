@@ -30,9 +30,14 @@ func BuildTLSClient(proxyEndpoint string, timeout time.Duration) (tls_client.Htt
 		return nil
 	}
 
+	timeoutSecs := int(timeout.Seconds())
+	if timeoutSecs < 1 {
+		timeoutSecs = 1
+	}
+
 	options := []tls_client.HttpClientOption{
 		tls_client.WithClientProfile(profiles.Chrome_124),
-		tls_client.WithTimeoutSeconds(int(timeout.Seconds())),
+		tls_client.WithTimeoutSeconds(timeoutSecs),
 		tls_client.WithInsecureSkipVerify(),
 		tls_client.WithCustomRedirectFunc(redirectCheck),
 	}

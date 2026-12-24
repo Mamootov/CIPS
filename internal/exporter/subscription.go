@@ -10,12 +10,14 @@ import (
 	"cips/internal/domain"
 )
 
-// GenerateCleanSubscription creates a subscription payload with smart tags.
-func GenerateCleanSubscription(reports []*domain.ProxyEvaluationReport, requiredProbeID string) string {
-	var sb strings.Builder
+// FilterReports filters proxy reports according to named preset and optional required probe.
+// It is pure/read-only and safe to call under RLock.
+func FilterReports(reports []*domain.ProxyEvaluationReport, filterType string, requiredProbeID string) []*domain.ProxyEvaluationReport {
+	filterLower := strings.ToLower(strings.TrimSpace(filterType))
+	out := make([]*domain.ProxyEvaluationReport, 0, len(reports))
 
 	for _, rep := range reports {
-		if !rep.IsClean {
+		if rep == nil || !rep.IsClean {
 			continue
 		}
 
@@ -26,8 +28,43 @@ func GenerateCleanSubscription(reports []*domain.ProxyEvaluationReport, required
 			}
 		}
 
+		switch filterLower {
+		case "", "clean", "all":
+			// All clean nodes
+		case "speed":
+			if rep.DownloadSpeedMbps <= 30 {
+				continue
+			}
+		case "residential":
+			if rep.IPInfo.ConnectionType != "Residential" {
+				continue
+			}
+		case "europe":
+			cc := strings.ToUpper(rep.IPInfo.CountryCode)
+			if cc != "DE" && cc != "NL" {
+				continue
+			}
+		}
+
+		out = append(out, rep)
+	}
+
+	return out
+}
+
+// GenerateCleanSubscription creates a subscription payload with smart tags.
+// It does NOT mutate report fields so it is safe under concurrent RLock.
+func GenerateCleanSubscription(reports []*domain.ProxyEvaluationReport, requiredProbeID string) string {
+	return GenerateFilteredSubscription(reports, "clean", requiredProbeID)
+}
+
+// GenerateFilteredSubscription creates a newline-delimited subscription payload applying filterType and requiredProbeID.
+func GenerateFilteredSubscription(reports []*domain.ProxyEvaluationReport, filterType string, requiredProbeID string) string {
+	filtered := FilterReports(reports, filterType, requiredProbeID)
+	var sb strings.Builder
+
+	for _, rep := range filtered {
 		enrichedURI := EnrichProxyRemark(rep)
-		rep.EnrichedURI = enrichedURI
 		sb.WriteString(enrichedURI)
 		sb.WriteString("\n")
 	}
@@ -116,8 +153,10 @@ func rewriteURLFragment(rawURI, newRemark string) string {
 }
 
 func rewriteVMessRemark(rawURI, newRemark string) string {
-	b64Part := strings.TrimPrefix(rawURI, "vmess://")
-	b64Part = strings.TrimPrefix(b64Part, "VMESS://")
+	if len(rawURI) <= len("vmess://") || !strings.EqualFold(rawURI[:len("vmess://")], "vmess://") {
+		return rawURI
+	}
+	b64Part := rawURI[len("vmess://"):]
 
 	decoded, err := base64.StdEncoding.DecodeString(b64Part)
 	if err != nil {
