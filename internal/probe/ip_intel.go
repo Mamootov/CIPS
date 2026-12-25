@@ -129,11 +129,18 @@ func (p *IPIntelProbe) ExtractIPInfo(ctx context.Context, proxyEndpoint string) 
 	return domain.IPEnrichment{Success: false}, fmt.Errorf("all IP intelligence providers failed")
 }
 
+var (
+	ipAPIURL           = "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,org,as,query,hosting,lat,lon"
+	ipWhoIsURL         = "https://ipwho.is/"
+	ipLeakNetURL       = "https://ipleak.net/json/"
+	cloudflareTraceURL = "https://speed.cloudflare.com/cdn-cgi/trace"
+)
+
 func queryIPAPI(ctx context.Context, client tls_client.HttpClient) (domain.IPEnrichment, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, "GET", "http://ip-api.com/json/?fields=status,country,countryCode,city,isp,org,as,query,hosting,lat,lon", nil)
+	req, err := http.NewRequestWithContext(reqCtx, "GET", ipAPIURL, nil)
 	if err != nil {
 		return domain.IPEnrichment{}, err
 	}
@@ -196,7 +203,7 @@ func queryIPWhoIs(ctx context.Context, client tls_client.HttpClient) (domain.IPE
 	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, "GET", "https://ipwho.is/", nil)
+	req, err := http.NewRequestWithContext(reqCtx, "GET", ipWhoIsURL, nil)
 	if err != nil {
 		return domain.IPEnrichment{}, err
 	}
@@ -268,7 +275,7 @@ func DetectHostOrigin(ctx context.Context) domain.IPEnrichment {
 	defer cancel()
 
 	// Tier 1: query ipwho.is directly
-	req, err := http.NewRequestWithContext(reqCtx, "GET", "https://ipwho.is/", nil)
+	req, err := http.NewRequestWithContext(reqCtx, "GET", ipWhoIsURL, nil)
 	if err == nil {
 		req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/124.0.0.0")
 		client, cErr := BuildTLSClient("", 3500*time.Millisecond)
@@ -323,7 +330,7 @@ func queryIPLeakNet(ctx context.Context, client tls_client.HttpClient) (domain.I
 	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, "GET", "https://ipleak.net/json/", nil)
+	req, err := http.NewRequestWithContext(reqCtx, "GET", ipLeakNetURL, nil)
 	if err != nil {
 		return domain.IPEnrichment{}, err
 	}
@@ -371,7 +378,7 @@ func queryCloudflareTrace(ctx context.Context, client tls_client.HttpClient) (do
 	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, "GET", "https://speed.cloudflare.com/cdn-cgi/trace", nil)
+	req, err := http.NewRequestWithContext(reqCtx, "GET", cloudflareTraceURL, nil)
 	if err != nil {
 		return domain.IPEnrichment{}, err
 	}

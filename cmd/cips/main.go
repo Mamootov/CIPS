@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -29,6 +31,8 @@ var (
 	subURL       string
 	outputSub    string
 	outputJSON   string
+	cliServices  string
+	cliSpeedtest bool
 )
 
 var rootCmd = &cobra.Command{
@@ -50,7 +54,9 @@ func init() {
 	rootCmd.PersistentFlags().StringVarP(&inputFile, "file", "f", "", "Optional path to proxy list file for direct CLI scanning")
 	rootCmd.PersistentFlags().StringVarP(&subURL, "sub", "s", "", "Optional remote subscription URL for direct CLI scanning")
 	rootCmd.PersistentFlags().StringVarP(&outputSub, "out", "o", "clean_sub.txt", "Path for clean exported subscription file")
-	rootCmd.PersistentFlags().StringVar(&outputJSON, "json", "", "Optional path to save full session telemetry JSON")
+	rootCmd.PersistentFlags().StringVar(&outputJSON, "json", "", "Optional file (.json) or directory path to save full session telemetry JSON")
+	rootCmd.PersistentFlags().StringVar(&cliServices, "services", "gemini,aistudio,chatgpt,claude", "Comma-separated AI probes for CLI mode (gemini,aistudio,chatgpt,claude)")
+	rootCmd.PersistentFlags().BoolVar(&cliSpeedtest, "speedtest", false, "Enable conditional Cloudflare download speedtest in CLI mode")
 }
 
 func main() {
@@ -184,14 +190,39 @@ func runCLIMode(ctx context.Context, xrayEngine *engine.XrayEngine, probes []dom
 		return
 	}
 
+	// Build dynamic CLI probe suite from --services flag
+	var selectedServices []string
+	for _, s := range strings.Split(cliServices, ",") {
+		if trimmed := strings.TrimSpace(strings.ToLower(s)); trimmed != "" {
+			selectedServices = append(selectedServices, trimmed)
+		}
+	}
+	cliProbes := probe.BuildProbeSuite(selectedServices, nil, probeTimeout)
+
+	var statsMu sync.Mutex
+	lastStats := domain.ScanSessionStats{
+		SessionID:     fmt.Sprintf("cli-%d", time.Now().Unix()),
+		StartTime:     time.Now().Unix(),
+		TotalIngested: totalParsed,
+		Deduplicated:  len(candidates),
+	}
+
 	callbacks := pipeline.OrchestratorCallbacks{
 		OnStatsUpdate: func(stats domain.ScanSessionStats) {
+			statsMu.Lock()
+			lastStats = stats
+			lastStats.TotalIngested = totalParsed
+			lastStats.Deduplicated = len(candidates)
+			statsMu.Unlock()
 			fmt.Printf("\r[Progress] Alive: %d | Dead: %d | AI Clean: %d / %d",
 				stats.Stage1Alive, stats.Stage1Dead, stats.Stage2Clean, stats.TotalIngested)
 		},
 	}
 
-	orch := pipeline.NewOrchestrator(xrayEngine, probes, concurrency, pingTimeout, probeTimeout, callbacks)
+	orch := pipeline.NewOrchestrator(xrayEngine, cliProbes, concurrency, pingTimeout, probeTimeout, callbacks)
+	if cliSpeedtest {
+		orch.SetSpeedOptions(true, probe.NewSpeedtestProbe(3*1024*1024, 3000))
+	}
 	reports, err := orch.Execute(ctx, candidates)
 	if err != nil && err != context.Canceled {
 		fmt.Printf("\n[Error] Pipeline execution error: %v\n", err)
@@ -208,17 +239,22 @@ func runCLIMode(ctx context.Context, xrayEngine *engine.XrayEngine, probes []dom
 		fmt.Printf("[Export] Clean subscription written to: %s\n", outputSub)
 	}
 
-	// JSON telemetry export
+	// JSON telemetry export (honors exact file path or directory passed to --json)
 	if outputJSON != "" {
-		reportMap := make(map[string]*domain.ProxyEvaluationReport)
+		reportMap := make(map[string]*domain.ProxyEvaluationReport, len(reports))
 		for _, r := range reports {
-			reportMap[r.Config.ID] = r
+			cloned := r.Clone()
+			if cloned.IsClean && cloned.EnrichedURI == "" {
+				cloned.EnrichedURI = exporter.EnrichProxyRemark(cloned)
+			}
+			reportMap[cloned.Config.ID] = cloned
 		}
-		stats := domain.ScanSessionStats{
-			TotalIngested: totalParsed,
-			Deduplicated:  len(candidates),
-		}
-		jsonPath, err := exporter.WriteSessionLog(stats, reportMap, "")
+		statsMu.Lock()
+		finalStats := lastStats
+		statsMu.Unlock()
+		finalStats.IsRunning = false
+
+		jsonPath, err := exporter.WriteSessionLog(finalStats, reportMap, outputJSON)
 		if err != nil {
 			fmt.Printf("[Error] Failed to write JSON telemetry: %v\n", err)
 		} else {

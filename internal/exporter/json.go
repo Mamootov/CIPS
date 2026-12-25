@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"cips/internal/domain"
@@ -19,20 +20,36 @@ type SessionLog struct {
 	Configurations  map[string]*domain.ProxyEvaluationReport `json:"configurations"`
 }
 
-// WriteSessionLog persists structured telemetry to a timestamped JSON file.
+// WriteSessionLog persists structured telemetry to a timestamped JSON file inside outputDir,
+// or directly to outputDir if it ends with ".json".
 func WriteSessionLog(stats domain.ScanSessionStats, reports map[string]*domain.ProxyEvaluationReport, outputDir string) (string, error) {
-	if outputDir == "" {
-		outputDir = "."
+	var filePath string
+	trimmed := strings.TrimSpace(outputDir)
+	if trimmed == "" {
+		filePath = fmt.Sprintf("session-%s.json", time.Now().Format("20060102-150405"))
+	} else if strings.HasSuffix(strings.ToLower(trimmed), ".json") {
+		filePath = trimmed
+		parentDir := filepath.Dir(filePath)
+		if parentDir != "" && parentDir != "." {
+			if err := os.MkdirAll(parentDir, 0755); err != nil {
+				return "", fmt.Errorf("failed to create log directory: %w", err)
+			}
+		}
+	} else {
+		if err := os.MkdirAll(trimmed, 0755); err != nil {
+			return "", fmt.Errorf("failed to create log directory: %w", err)
+		}
+		filename := fmt.Sprintf("session-%s.json", time.Now().Format("20060102-150405"))
+		filePath = filepath.Join(trimmed, filename)
 	}
 
-	if err := os.MkdirAll(outputDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create log directory: %w", err)
+	var duration float64
+	if stats.StartTime > 0 {
+		duration = float64(time.Now().Unix() - stats.StartTime)
+		if duration < 0 {
+			duration = 0
+		}
 	}
-
-	filename := fmt.Sprintf("session-%s.json", time.Now().Format("20060102-150405"))
-	filePath := filepath.Join(outputDir, filename)
-
-	duration := float64(time.Now().Unix() - stats.StartTime)
 
 	logObj := SessionLog{
 		SessionID:       stats.SessionID,

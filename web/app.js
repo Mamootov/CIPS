@@ -172,7 +172,8 @@ const Cockpit = {
     activeArc: null,
     activeGlowTube: null,
     packetObjects: [],
-    nodeMeshes: []
+    nodeMeshes: [],
+    clickablePins: []
   },
 
   // Assets
@@ -375,8 +376,32 @@ const Cockpit = {
       .replace(/'/g, '&#39;');
   },
 
+  loadProbePreferences() {
+    try {
+      const raw = window.localStorage?.getItem('cips_probe_prefs_v1');
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed.customProbes)) {
+        this.state.customProbes = parsed.customProbes.filter(cp => cp && cp.id && cp.target_url);
+      }
+      if (Array.isArray(parsed.activeProbes)) {
+        this.state.activeProbes = parsed.activeProbes.filter(id => typeof id === 'string');
+      }
+    } catch (e) {}
+  },
+
+  saveProbePreferences() {
+    try {
+      window.localStorage?.setItem('cips_probe_prefs_v1', JSON.stringify({
+        activeProbes: this.state.activeProbes,
+        customProbes: this.state.customProbes
+      }));
+    } catch (e) {}
+  },
+
   // Initialization Lifecycle
   init() {
+    this.loadProbePreferences();
     this.setupViewNavigation();
     this.setupModals();
     this.setupTableEvents();
@@ -435,21 +460,76 @@ const Cockpit = {
       if (toggle) toggle.checked = isEnabled;
 
       const card = document.querySelector(`.probe-card[data-probe="${p}"]`);
-      const statPass = document.getElementById(`stat-${p}-pass`);
+      const statPass = document.getElementById(p === 'speedtest' ? 'stat-speed-status' : `stat-${p}-pass`);
       if (card) {
         if (isEnabled) {
           card.classList.remove('probe-disabled');
           if (statPass) {
-            statPass.textContent = '● Active In Scan';
+            statPass.textContent = p === 'speedtest' ? '● Enabled' : '● Active In Scan';
             statPass.className = 'stat-pass';
           }
         } else {
           card.classList.add('probe-disabled');
           if (statPass) {
-            statPass.textContent = '○ Inactive / Bypassed';
+            statPass.textContent = p === 'speedtest' ? '○ Disabled' : '○ Inactive / Bypassed';
             statPass.className = 'stat-inactive';
           }
         }
+      }
+    });
+
+    this.renderCustomProbeCards();
+  },
+
+  renderCustomProbeCards() {
+    const grid = document.getElementById('probes-grid');
+    if (!grid) return;
+    const builderCard = grid.querySelector('.builder-card');
+
+    grid.querySelectorAll('.custom-probe-card').forEach(el => el.remove());
+
+    this.state.customProbes.forEach(cp => {
+      const isEnabled = this.state.activeProbes.includes(cp.id);
+      const card = document.createElement('div');
+      card.className = `probe-card custom-probe-card ${isEnabled ? '' : 'probe-disabled'}`;
+      card.dataset.probe = cp.id;
+
+      const safeId = this.escapeHTML(cp.id);
+      const safeName = this.escapeHTML(cp.name);
+      const safeUrl = this.escapeHTML(cp.target_url);
+      const ruleText = cp.required_body
+        ? `HTTP ${Number(cp.expected_status) || 200} + "${this.escapeHTML(cp.required_body)}"`
+        : `HTTP ${Number(cp.expected_status) || 200}`;
+
+      card.innerHTML = `
+        <div class="card-top">
+          <div class="probe-badge">
+            <div class="probe-icon">🧪</div>
+            <div>
+              <div class="probe-name">${safeName}</div>
+              <div class="probe-target">${safeUrl}</div>
+            </div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" data-custom-toggle="${safeId}" ${isEnabled ? 'checked' : ''}>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div class="probe-details">
+          <div class="detail-row"><span>Assertion:</span><span class="detail-val">${ruleText}</span></div>
+          <div class="detail-row"><span>TLS Profile:</span><span class="detail-val">Chrome 124 / H2</span></div>
+          <div class="detail-row"><span>Timeout:</span><span class="detail-val">${(this.state.stage2Timeout || 8000).toLocaleString()} ms</span></div>
+        </div>
+        <div class="probe-stats-bar">
+          <span class="${isEnabled ? 'stat-pass' : 'stat-inactive'}">${isEnabled ? '● Active In Scan' : '○ Inactive / Bypassed'}</span>
+          <button class="btn-delete-probe" data-custom-delete="${safeId}" title="Remove custom probe">Remove</button>
+        </div>
+      `;
+
+      if (builderCard) {
+        grid.insertBefore(card, builderCard);
+      } else {
+        grid.appendChild(card);
       }
     });
   },
@@ -862,6 +942,7 @@ const Cockpit = {
           } else {
             this.state.activeProbes = this.state.activeProbes.filter(p => p !== probe);
           }
+          this.saveProbePreferences();
           this.updateProbeStudioDisplays();
           this.renderTableHeaders();
           this.renderTable();
@@ -871,6 +952,37 @@ const Cockpit = {
         });
       }
     });
+
+    const probesGrid = document.getElementById('probes-grid');
+    if (probesGrid) {
+      probesGrid.addEventListener('change', (e) => {
+        const input = e.target.closest('input[data-custom-toggle]');
+        if (!input) return;
+        const id = input.dataset.customToggle;
+        if (input.checked) {
+          if (!this.state.activeProbes.includes(id)) this.state.activeProbes.push(id);
+        } else {
+          this.state.activeProbes = this.state.activeProbes.filter(p => p !== id);
+        }
+        this.saveProbePreferences();
+        this.updateProbeStudioDisplays();
+        this.renderTableHeaders();
+        this.renderTable();
+      });
+
+      probesGrid.addEventListener('click', (e) => {
+        const delBtn = e.target.closest('button[data-custom-delete]');
+        if (!delBtn) return;
+        const id = delBtn.dataset.customDelete;
+        this.state.customProbes = this.state.customProbes.filter(cp => cp.id !== id);
+        this.state.activeProbes = this.state.activeProbes.filter(p => p !== id);
+        this.saveProbePreferences();
+        this.updateProbeStudioDisplays();
+        this.renderTableHeaders();
+        this.renderTable();
+        this.showToast(`Removed custom probe: ${id}`, '🗑️');
+      });
+    }
 
     const addCustomBtn = document.getElementById('btn-save-custom-probe');
     if (addCustomBtn) {
@@ -891,10 +1003,12 @@ const Cockpit = {
             timeout_ms: this.state.stage2Timeout || 8000,
             enabled: true
           };
+          this.state.customProbes = this.state.customProbes.filter(cp => cp.id !== probeId);
           this.state.customProbes.push(customDef);
           if (!this.state.activeProbes.includes(probeId)) {
             this.state.activeProbes.push(probeId);
           }
+          this.saveProbePreferences();
           this.showToast(`Added custom probe: ${name}`, '✨');
           this.updateProbeStudioDisplays();
           this.renderTableHeaders();
@@ -964,14 +1078,23 @@ const Cockpit = {
       return;
     }
 
+    const builtinIds = new Set(['gemini', 'aistudio', 'chatgpt', 'claude']);
+    const enabledServices = this.state.activeProbes.filter(p => builtinIds.has(p));
+    const enabledCustomProbes = this.state.customProbes.filter(cp => this.state.activeProbes.includes(cp.id));
+
+    if (enabledServices.length === 0 && enabledCustomProbes.length === 0) {
+      this.showToast('Enable at least one AI probe in Probe Studio before starting', '⚠️', 3500);
+      return;
+    }
+
     const payload = {
       concurrency: this.state.concurrency || 20,
       stage1_timeout_ms: this.state.stage1Timeout || 3000,
       stage2_timeout_ms: this.state.stage2Timeout || 8000,
       speedtest_bytes: (this.state.speedtestSizeMb || 3) * 1024 * 1024,
       enable_speedtest: this.state.activeProbes.includes('speedtest'),
-      services: this.state.activeProbes.filter(p => p !== 'speedtest'),
-      custom_probes: this.state.customProbes
+      services: enabledServices,
+      custom_probes: enabledCustomProbes
     };
 
     try {
@@ -1199,6 +1322,11 @@ const Cockpit = {
     latencies.sort((a, b) => a - b);
     const p50 = latencies.length ? latencies[Math.floor(latencies.length * 0.5)] : 0;
     const p95 = latencies.length ? latencies[Math.floor(latencies.length * 0.95)] : 0;
+    let jitterMs = 0;
+    if (latencies.length >= 2) {
+      const deviations = latencies.map(l => Math.abs(l - p50)).sort((a, b) => a - b);
+      jitterMs = Math.round(deviations[Math.floor(deviations.length * 0.5)]);
+    }
     const avgSpeed = speedCount ? (speedSum / speedCount).toFixed(1) : '0.0';
     const yieldPct = total ? ((clean / total) * 100).toFixed(1) : '0.0';
 
@@ -1209,7 +1337,7 @@ const Cockpit = {
     const peakEl = document.getElementById('kpi-peak-speed');
     if (peakEl) peakEl.textContent = `▲ Peak ${peakSpeed.toFixed(1)} Mbps (Cloudflare)`;
     document.getElementById('kpi-p50').innerHTML = `${p50} <span class="kpi-denom">ms</span>`;
-    document.getElementById('kpi-p95').textContent = `p95: ${p95} ms · Jitter: ±${Math.round(p95 * 0.08)}ms`;
+    document.getElementById('kpi-p95').textContent = `p95: ${p95} ms · Jitter: ±${jitterMs}ms`;
 
     if (total > 0) {
       document.getElementById('bar-seg-clean').style.width = `${(clean / total) * 100}%`;
@@ -1674,8 +1802,29 @@ const Cockpit = {
       initialized: true,
       scene, camera, renderer, controls, globeGroup, globeRadius,
       activeArc: null, activeGlowTube: null, activeCurve: null,
-      packetObjects: [], nodeMeshes: []
+      packetObjects: [], nodeMeshes: [], clickablePins: []
     };
+
+    // Click-to-select Raycaster on 3D node pins (ignores camera drag movements)
+    const raycaster = new THREE.Raycaster();
+    const mouse = new THREE.Vector2();
+    let downX = 0, downY = 0;
+    canvas.addEventListener('pointerdown', (e) => {
+      downX = e.clientX;
+      downY = e.clientY;
+    });
+    canvas.addEventListener('pointerup', (e) => {
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) return;
+      if (!this.globe3D.clickablePins || this.globe3D.clickablePins.length === 0) return;
+      const rect = canvas.getBoundingClientRect();
+      mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(mouse, camera);
+      const hits = raycaster.intersectObjects(this.globe3D.clickablePins, false);
+      if (hits.length > 0 && hits[0].object?.userData?.nodeId) {
+        this.selectGlobeNode(hits[0].object.userData.nodeId);
+      }
+    });
 
     const animate = () => {
       requestAnimationFrame(animate);
@@ -1726,6 +1875,19 @@ const Cockpit = {
     return new THREE.Vector3(x, y, z);
   },
 
+  extractCountryFromRemark(remark) {
+    if (!remark) return null;
+    const upper = String(remark).toUpperCase();
+    const tokenRe = /(?:^|[\s\[\(\-_|:])([A-Z]{2})(?:$|[\s\]\)\-_|:])/g;
+    let m;
+    while ((m = tokenRe.exec(upper)) !== null) {
+      if (this.countryGeoDefaults[m[1]]) {
+        return m[1];
+      }
+    }
+    return null;
+  },
+
   // DYNAMIC LIVE 3D NODES SYNC FROM REAL TESTED REPORTS
   syncGlobeNodes() {
     if (!this.globe3D.initialized) return;
@@ -1741,6 +1903,7 @@ const Cockpit = {
       }
     });
     this.globe3D.nodeMeshes = [];
+    this.globe3D.clickablePins = [];
 
     // Dynamic Origin Position (Auto-detected Host Egress)
     const origLat = this.state.origin.latitude || 35.6892;
@@ -1766,18 +1929,7 @@ const Cockpit = {
     reports.forEach(r => {
       let lat = r.ip_info?.latitude;
       let lon = r.ip_info?.longitude;
-      let cc = r.ip_info?.country_code;
-
-      if (!cc && r.config?.remark) {
-        const rem = r.config.remark.toUpperCase();
-        for (const code of Object.keys(this.countryGeoDefaults)) {
-          if (rem.includes(code)) {
-            cc = code;
-            break;
-          }
-        }
-      }
-      if (!cc) cc = 'DE';
+      let cc = r.ip_info?.country_code || this.extractCountryFromRemark(r.config?.remark);
 
       if (!lat || !lon) {
         const def = this.getCountryFallback(cc);
@@ -1817,8 +1969,10 @@ const Cockpit = {
           new THREE.MeshBasicMaterial({ color: pinColor })
         );
         pin.position.copy(pos);
+        pin.userData = { nodeId: report.config.id };
         globeGroup.add(pin);
         this.globe3D.nodeMeshes.push(pin);
+        this.globe3D.clickablePins.push(pin);
 
         if (isSelected) {
           const halo = new THREE.Mesh(
@@ -1838,11 +1992,11 @@ const Cockpit = {
       this.state.selectedNodeId = selectedReport.config.id;
       let lat = selectedReport.ip_info?.latitude;
       let lon = selectedReport.ip_info?.longitude;
-      const cc = selectedReport.ip_info?.country_code || 'DE';
+      const cc = selectedReport.ip_info?.country_code || this.extractCountryFromRemark(selectedReport.config?.remark);
       if (!lat || !lon) {
         const def = this.getCountryFallback(cc);
-      lat = def.lat;
-      lon = def.lon;
+        lat = def.lat;
+        lon = def.lon;
       }
       selectedPos = this.latLonToVec3(lat, lon, globeRadius);
     }
@@ -1861,14 +2015,28 @@ const Cockpit = {
     if (!list) return;
 
     const sel = this.state.reports.get(this.state.selectedNodeId);
-    const targetCity = sel?.ip_info?.city || sel?.ip_info?.country_name || 'Destination';
-    title.textContent = `${targetCity} Hub Cluster`;
+    const selCC = sel?.ip_info?.country_code;
+    let clusterNodes = reports;
+    if (selCC) {
+      const sameCountry = reports.filter(r => r.ip_info?.country_code === selCC);
+      if (sameCountry.length > 0) {
+        clusterNodes = sameCountry;
+      }
+    }
+
+    const sortedNodes = [...clusterNodes].sort((a, b) => {
+      if (a.is_clean !== b.is_clean) return a.is_clean ? -1 : 1;
+      return (b.download_speed_mbps || 0) - (a.download_speed_mbps || 0);
+    });
+
+    const targetCity = sel?.ip_info?.city || sel?.ip_info?.country_name || (selCC ? this.getCountryFallback(selCC).name : 'Fleet');
+    title.textContent = selCC ? `${targetCity} Hub Cluster` : 'Fleet Nodes';
 
     let clean = 0;
-    reports.forEach(r => { if (r.is_clean) clean++; });
-    cnt.textContent = `${clean}/${reports.length} Clean`;
+    sortedNodes.forEach(r => { if (r.is_clean) clean++; });
+    cnt.textContent = `${clean}/${sortedNodes.length} Clean`;
 
-    list.innerHTML = reports.slice(0, 8).map(r => {
+    list.innerHTML = sortedNodes.slice(0, 20).map(r => {
       const isSel = r.config.id === this.state.selectedNodeId;
       const speed = r.download_speed_mbps > 0 ? `${r.download_speed_mbps.toFixed(0)} Mbps` : '-';
       const safeId = this.escapeHTML(r.config.id);
@@ -1982,17 +2150,42 @@ const Cockpit = {
 
   updateInspectorCard(r) {
     if (!r) return;
-    const flag = this.getCountryFlag(r.ip_info?.country_code || 'DE');
-    const city = r.ip_info?.city || r.ip_info?.country_name || 'Destination';
+    const cc = r.ip_info?.country_code || this.extractCountryFromRemark(r.config?.remark);
+    const fallback = this.getCountryFallback(cc);
+    const flag = cc ? this.getCountryFlag(cc) : '🌐';
+    const city = r.ip_info?.city || r.ip_info?.country_name || fallback.city;
+    const lat = r.ip_info?.latitude || fallback.lat;
+    const lon = r.ip_info?.longitude || fallback.lon;
 
     document.getElementById('inspect-node-title').textContent = r.config.remark || r.config.server;
-    document.getElementById('inspect-node-dest').textContent = `${this.state.origin.flag} ${this.state.origin.city} ──────> ${flag} ${city}`;
-    document.getElementById('inspect-geo').textContent = `${flag} ${city} (${r.ip_info?.latitude?.toFixed(2) || '50.11'}° N, ${r.ip_info?.longitude?.toFixed(2) || '8.68'}° E)`;
+
+    const badgeEl = document.getElementById('inspect-node-clean-badge');
+    if (badgeEl) {
+      if (r.is_clean) {
+        badgeEl.textContent = '🌟 Clean';
+        badgeEl.className = 'clean-badge-glow';
+      } else if (r.state === 'COMPLETE' || r.state === 'STAGE1_DEAD') {
+        badgeEl.textContent = '✗ Blocked / Fail';
+        badgeEl.className = 'clean-badge-glow is-fail';
+      } else {
+        badgeEl.textContent = '⏳ Pending';
+        badgeEl.className = 'clean-badge-glow is-pending';
+      }
+    }
+
+    const originEl = document.getElementById('inspect-node-origin');
+    if (originEl) {
+      originEl.textContent = `${this.state.origin.flag} ${this.state.origin.city} (Origin)`;
+    }
+    document.getElementById('inspect-node-dest').textContent = `${flag} ${city}`;
+    document.getElementById('inspect-geo').textContent = `${flag} ${city} (${lat.toFixed(2)}°, ${lon.toFixed(2)}°)`;
     document.getElementById('inspect-jitter').textContent = `Node in ${city} Cluster`;
     document.getElementById('inspect-proto').textContent = `${(r.config.protocol || 'VLESS').toUpperCase()} :${r.config.port}`;
     document.getElementById('inspect-isp').textContent = `${r.ip_info?.exit_ip || '-'} (${r.ip_info?.isp || 'Unknown'})`;
-    document.getElementById('inspect-conn-type').textContent = r.ip_info?.connection_type === 'Residential' ? '🏠 Residential (Clean ASN)' : '🏢 DataCenter';
-    document.getElementById('inspect-speed-ping').textContent = `${r.download_speed_mbps?.toFixed(1) || '0.0'} Mbps · ${r.stage1_latency_ms || 140}ms`;
+    document.getElementById('inspect-conn-type').textContent = r.ip_info?.connection_type === 'Residential'
+      ? '🏠 Residential (Clean ASN)'
+      : (r.ip_info?.connection_type || 'Unknown');
+    document.getElementById('inspect-speed-ping').textContent = `${r.download_speed_mbps?.toFixed(1) || '0.0'} Mbps · ${r.stage1_latency_ms || 0}ms`;
 
     const chipsEl = document.getElementById('inspect-ai-chips');
     if (chipsEl && r.probe_results) {
@@ -2007,7 +2200,7 @@ const Cockpit = {
     const copyBtn = document.getElementById('btn-copy-inspected');
     if (copyBtn) {
       copyBtn.onclick = () => {
-        navigator.clipboard.writeText(r.config.raw_uri);
+        this.copyToClipboard(r.enriched_uri || r.config.raw_uri);
         copyBtn.textContent = '✅ Copied!';
         setTimeout(() => copyBtn.textContent = '📋 Copy Verified Config Link', 2000);
       };

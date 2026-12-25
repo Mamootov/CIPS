@@ -15,8 +15,10 @@
   --text-muted: #64748b;
   
   --emerald-primary: #10b981;
+  --brand-mint: #34d399;
   --emerald-glow: rgba(16, 185, 129, 0.18);
   --cyan-accent: #38bdf8;
+  --sky-accent: #38bdf8;
   --neon-purple: #a855f7;
   --neon-pink: #ec4899;
   --amber-warning: #f59e0b;
@@ -460,7 +462,7 @@ tbody td {
   gap: 6px;
 }
 
-.btn-copy-node {
+tbody .btn-copy-node {
   opacity: 0;
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.12);
@@ -480,7 +482,7 @@ tbody tr:hover .btn-copy-node {
   opacity: 1;
 }
 
-.btn-copy-node:hover {
+tbody .btn-copy-node:hover {
   background: rgba(56, 189, 248, 0.2);
   border-color: var(--sky-accent);
   color: #fff;
@@ -513,7 +515,9 @@ tbody tr:hover .btn-copy-node {
 .proto-vless { background: rgba(56, 189, 248, 0.15); color: #38bdf8; }
 .proto-vmess { background: rgba(168, 85, 247, 0.15); color: #c084fc; }
 .proto-trojan { background: rgba(244, 63, 94, 0.15); color: #fb7185; }
-.proto-ss { background: rgba(16, 185, 129, 0.15); color: #34d399; }
+.proto-ss, .proto-shadowsocks { background: rgba(16, 185, 129, 0.15); color: #34d399; }
+.proto-socks5 { background: rgba(245, 158, 11, 0.15); color: #fbbf24; }
+.proto-http { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
 
 /* IP & ISP CELL */
 .ip-isp-cell {
@@ -721,6 +725,17 @@ canvas#globe-canvas {
   color: #fbbf24;
   font-size: 12px;
   text-shadow: 0 0 8px rgba(251, 191, 36, 0.6);
+  white-space: nowrap;
+}
+
+.clean-badge-glow.is-fail {
+  color: #fb7185;
+  text-shadow: 0 0 8px rgba(244, 63, 94, 0.45);
+}
+
+.clean-badge-glow.is-pending {
+  color: var(--text-muted);
+  text-shadow: none;
 }
 
 .node-corridor-route {
@@ -780,7 +795,8 @@ canvas#globe-canvas {
   color: var(--text-muted);
 }
 
-.btn-copy-node {
+.node-inspector-card .btn-copy-node {
+  opacity: 1;
   width: 100%;
   background: linear-gradient(135deg, #10b981, #06b6d4);
   color: #022c22;
@@ -796,6 +812,28 @@ canvas#globe-canvas {
   justify-content: center;
   gap: 6px;
   font-family: var(--font-sans);
+  transition: transform 0.15s ease, filter 0.15s ease;
+}
+
+.node-inspector-card .btn-copy-node:hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.btn-delete-probe {
+  background: rgba(244, 63, 94, 0.14);
+  color: #fb7185;
+  border: 1px solid rgba(244, 63, 94, 0.25);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  font-family: var(--font-sans);
+}
+
+.btn-delete-probe:hover {
+  background: rgba(244, 63, 94, 0.3);
 }
 
 /* RIGHT CLUSTER CARD */

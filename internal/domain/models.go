@@ -80,6 +80,12 @@ func (c *ProxyConfig) Validate() error {
 	if c.Protocol == "" {
 		return fmt.Errorf("proxy protocol cannot be empty")
 	}
+	switch c.Protocol {
+	case ProtocolVLESS, ProtocolVMess, ProtocolTrojan, ProtocolShadowsocks:
+		if strings.TrimSpace(c.UUID) == "" {
+			return fmt.Errorf("%s proxy credentials/uuid cannot be empty", c.Protocol)
+		}
+	}
 	return nil
 }
 
